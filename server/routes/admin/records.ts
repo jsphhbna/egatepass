@@ -6,12 +6,17 @@ import { jsonResponse, readBearerToken } from '../../http.js';
 import { resolveVisitorAccountability, getAccountabilitySummary } from '../../lib/accountability.js';
 import { assignPassExpectedGate } from '../../lib/office.js';
 import {
+  getStandingPassDetail,
   issueStandingVisitorPass,
   listStandingVisitorPasses,
   updateStandingVisitorPassStatus,
 } from '../../lib/standingPass.js';
 import { getServerSupabaseClients } from '../../supabase.js';
-import { issueStandingPassSchema, updateStandingPassStatusSchema } from '../../../src/lib/standingPass.js';
+import {
+  getStandingPassDetailSchema,
+  issueStandingPassSchema,
+  updateStandingPassStatusSchema,
+} from '../../../src/lib/standingPass.js';
 
 const EXPORT_MAX_ROWS = 5000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -912,6 +917,29 @@ async function handlePost(request: Request): Promise<Response> {
   if (!token) return jsonResponse(401, { error: 'authentication_required' });
 
   const body = await request.json().catch(() => null);
+
+  if (body && typeof body === 'object' && (body as Record<string, unknown>).action === 'get_standing_pass_detail') {
+    const { action: _action, ...payloadInput } = body as Record<string, unknown>;
+    const parsed = getStandingPassDetailSchema.safeParse(payloadInput);
+    if (!parsed.success) {
+      return jsonResponse(400, {
+        error: 'invalid_standing_pass_detail_request',
+        message: 'Request payload failed schema validation.',
+        details: parsed.error.issues,
+      });
+    }
+
+    try {
+      const { admin } = getServerSupabaseClients();
+      await requireStaffActor(admin, token, ['superadmin']);
+      const result = await getStandingPassDetail(admin, parsed.data.standingPassId);
+      return jsonResponse(result.status, result.body);
+    } catch (error) {
+      if (error instanceof HttpError) return jsonResponse(error.status, { error: error.code });
+      console.error('Standing pass detail lookup failed.', JSON.stringify(extractErrorDiagnostics(error)));
+      return jsonResponse(500, { error: 'standing_pass_detail_failed' });
+    }
+  }
 
   if (body && typeof body === 'object' && (body as Record<string, unknown>).action === 'issue_standing_pass') {
     const { action: _action, ...payloadInput } = body as Record<string, unknown>;

@@ -52,6 +52,7 @@ export interface StandingVisitorPass {
   revokedAt: string | null;
   revokeReason: string | null;
   notes: string | null;
+  hasPhoto: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,4 +60,9 @@ export interface StandingVisitorPass {
 export interface IssueStandingPassResponse {
   standingPass: StandingVisitorPass;
   qrToken: string; // Raw token returned once upon issuance for QR rendering/printing
+}
+
+export interface StandingPassDetailResponse {
+  standingPass: StandingVisitorPass;
+  qrToken: string | null; // Deterministically derived for passes issued with token_nonce; null for legacy digest-only passes
 }

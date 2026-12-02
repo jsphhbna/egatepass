@@ -386,6 +386,24 @@ async function handleRequest(request: Request): Promise<Response> {
       }
     }
 
+    const standingPhotoSet = new Set<string>();
+    const standingPassIds = Array.from(
+      new Set(Array.from(standingPassByPassId.values()).map((item) => item.id)),
+    );
+    if (standingPassIds.length > 0) {
+      const { data: standingPhotos, error: standingPhotoErr } = await admin
+        .from('standing_visitor_passes')
+        .select('id, photo_object_path')
+        .in('id', standingPassIds)
+        .not('photo_object_path', 'is', null);
+      if (standingPhotoErr) throw standingPhotoErr;
+      for (const row of standingPhotos || []) {
+        if (row.photo_object_path) {
+          standingPhotoSet.add(row.id);
+        }
+      }
+    }
+
     const entries = passList.map((p) => {
       const v = visitorMap.get(p.visitor_id);
       const veh = vehicleMap.get(p.id);
@@ -406,7 +424,7 @@ async function handleRequest(request: Request): Promise<Response> {
         timeOut: p.time_out || null,
         visitorName: v?.full_name || 'Visitor',
         purpose: ov?.purpose || v?.purpose || '',
-        photoEvidenceId: photoMap.get(p.visitor_id) || null,
+        photoEvidenceId: photoMap.get(p.visitor_id) || (sp && standingPhotoSet.has(sp.id) ? sp.id : null),
         gate: p.gate,
         standingPassId: sp?.id ?? null,
         standingPass: sp

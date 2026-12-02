@@ -648,6 +648,7 @@ export function AdminRecords() {
 
     setStandingPassPrefill({
       returningProfileId: pass.returningProfileId ?? null,
+      sourcePhotoEvidenceId: pass.photoPublicId ?? null,
       fullName: pass.visitorName,
       contactNumber: pass.contactNumber ?? '',
       email: pass.email ?? null,

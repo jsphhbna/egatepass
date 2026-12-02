@@ -79,6 +79,18 @@ export const issueStandingPassSchema = z.object({
     makeModel: z.string().trim().max(100).optional(),
   }).nullable().optional(),
   notes: z.string().trim().max(500).nullable().optional(),
+  photoDataUrl: z.string().trim().min(20).max(7_000_000).nullable().optional(),
+  sourcePhotoEvidenceId: z.uuid().nullable().optional(),
+}).strict().refine(
+  (data) => Boolean((data.photoDataUrl && data.photoDataUrl.length > 0) || data.sourcePhotoEvidenceId),
+  {
+    message: 'Visitor face photo is required.',
+    path: ['photoDataUrl'],
+  },
+);
+
+export const getStandingPassDetailSchema = z.object({
+  standingPassId: z.uuid(),
 }).strict();
 
 export const updateStandingPassStatusSchema = z.object({
