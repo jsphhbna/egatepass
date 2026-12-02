@@ -1,15 +1,17 @@
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { HttpError, requireStaffActor } from '../../actors.js';
 import { decodeCursorStrict, encodeCursor } from '../../cursor.js';
 import { jsonResponse, readBearerToken } from '../../http.js';
 import { resolveVisitorAccountability, getAccountabilitySummary } from '../../lib/accountability.js';
 import { assignPassExpectedGate } from '../../lib/office.js';
+import {
+  issueStandingVisitorPass,
+  listStandingVisitorPasses,
+  updateStandingVisitorPassStatus,
+} from '../../lib/standingPass.js';
 import { getServerSupabaseClients } from '../../supabase.js';
-import { normalizePhMobile } from '../../../src/lib/phPhone.js';
-import { normalizeVehiclePlate } from '../../../src/lib/vehiclePlate.js';
 import { issueStandingPassSchema, updateStandingPassStatusSchema } from '../../../src/lib/standingPass.js';
-import type { StandingPassCategory, StandingPassStatus, StandingVisitorPass } from '../../../src/types/standingPass.js';
 
 const EXPORT_MAX_ROWS = 5000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -382,111 +384,6 @@ function mapOfflineRecord(row: RawOfflineRecordRow) {
   };
 }
 
-interface RawStandingPassRow {
-  id: string;
-  public_reference: string;
-  returning_profile_id: string | null;
-  full_name: string;
-  contact_number: string;
-  email: string | null;
-  home_address: string | null;
-  gender: string | null;
-  category: string;
-  label: string | null;
-  purpose: string;
-  status: string;
-  valid_from: string;
-  valid_until: string | null;
-  allow_after_hours: boolean;
-  allowed_gate: string | null;
-  vehicle_type: string | null;
-  plate_number: string | null;
-  plate_key: string | null;
-  vehicle_color: string | null;
-  vehicle_make_model: string | null;
-  active_pass_id: string | null;
-  total_visits: number;
-  last_scanned_at: string | null;
-  issued_by: string | null;
-  revoked_by: string | null;
-  revoked_at: string | null;
-  revoke_reason: string | null;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-const STANDING_PASS_SELECT_COLUMNS = `
-  id,
-  public_reference,
-  returning_profile_id,
-  full_name,
-  contact_number,
-  email,
-  home_address,
-  gender,
-  category,
-  label,
-  purpose,
-  status,
-  valid_from,
-  valid_until,
-  allow_after_hours,
-  allowed_gate,
-  vehicle_type,
-  plate_number,
-  plate_key,
-  vehicle_color,
-  vehicle_make_model,
-  active_pass_id,
-  total_visits,
-  last_scanned_at,
-  issued_by,
-  revoked_by,
-  revoked_at,
-  revoke_reason,
-  notes,
-  created_at,
-  updated_at
-`;
-
-function mapStandingPass(row: RawStandingPassRow): StandingVisitorPass {
-  return {
-    id: row.id,
-    publicReference: row.public_reference,
-    returningProfileId: row.returning_profile_id ?? null,
-    fullName: row.full_name,
-    contactNumber: row.contact_number,
-    email: row.email ?? null,
-    homeAddress: row.home_address ?? null,
-    gender: (row.gender as 'Male' | 'Female' | null) ?? null,
-    category: row.category as StandingPassCategory,
-    label: row.label ?? null,
-    purpose: row.purpose,
-    status: row.status as StandingPassStatus,
-    validFrom: row.valid_from,
-    validUntil: row.valid_until ?? null,
-    allowAfterHours: Boolean(row.allow_after_hours),
-    allowedGate: row.allowed_gate ?? null,
-    vehicleType: row.vehicle_type ?? null,
-    plateNumber: row.plate_number ?? null,
-    plateKey: row.plate_key ?? null,
-    vehicleColor: row.vehicle_color ?? null,
-    vehicleMakeModel: row.vehicle_make_model ?? null,
-    activePassId: row.active_pass_id ?? null,
-    isCurrentlyInside: Boolean(row.active_pass_id),
-    totalVisits: Number(row.total_visits ?? 0),
-    lastScannedAt: row.last_scanned_at ?? null,
-    issuedBy: row.issued_by ?? null,
-    revokedBy: row.revoked_by ?? null,
-    revokedAt: row.revoked_at ?? null,
-    revokeReason: row.revoke_reason ?? null,
-    notes: row.notes ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
 async function handleGet(request: Request): Promise<Response> {
   const token = readBearerToken(request);
   if (!token) return jsonResponse(401, { error: 'authentication_required' });
@@ -539,86 +436,14 @@ async function handleGet(request: Request): Promise<Response> {
     const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
 
     if (mode === 'standing') {
-      let standingQuery = admin
-        .from('standing_visitor_passes')
-        .select(STANDING_PASS_SELECT_COLUMNS, { count: 'exact' })
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false });
-
-      if (statusParam && statusParam !== 'all') {
-        const statuses = statusParam.split(',').map((s) => s.trim()).filter(Boolean);
-        if (statuses.length === 1) {
-          standingQuery = standingQuery.eq('status', statuses[0]);
-        } else if (statuses.length > 1) {
-          standingQuery = standingQuery.in('status', statuses);
-        }
-      }
-
-      if (searchParam) {
-        const cleanedSearch = searchParam.replace(/[,()]/g, ' ').trim();
-        if (cleanedSearch) {
-          const digits = cleanedSearch.replace(/\D/g, '');
-          const orConditions = [
-            `full_name.ilike.%${cleanedSearch}%`,
-            `label.ilike.%${cleanedSearch}%`,
-            `purpose.ilike.%${cleanedSearch}%`,
-            `category.ilike.%${cleanedSearch}%`,
-            `allowed_gate.ilike.%${cleanedSearch}%`,
-            `plate_number.ilike.%${cleanedSearch}%`,
-            `plate_key.ilike.%${cleanedSearch.toUpperCase()}%`,
-          ];
-          if (digits.length >= 4) {
-            orConditions.push(`contact_number.ilike.%${digits}%`);
-            if (digits.startsWith('09') && digits.length >= 5) {
-              orConditions.push(`contact_number.ilike.%+63${digits.slice(1)}%`);
-            } else if (digits.startsWith('639') && digits.length >= 6) {
-              orConditions.push(`contact_number.ilike.%0${digits.slice(2)}%`);
-            }
-          }
-          standingQuery = standingQuery.or(orConditions.join(','));
-        }
-      }
-
-      if (decodedCursor) {
-        if (decodedCursor.id) {
-          standingQuery = standingQuery.or(
-            `created_at.lt.${decodedCursor.timestamp},and(created_at.eq.${decodedCursor.timestamp},id.lt.${decodedCursor.id})`,
-          );
-        } else {
-          standingQuery = standingQuery.lt('created_at', decodedCursor.timestamp);
-        }
-      }
-
-      standingQuery = standingQuery.limit(exportAll ? EXPORT_MAX_ROWS : pageSize + 1);
-      const { data: rawStandingRows, count: standingCount, error: standingErr } = await standingQuery;
-      if (standingErr) throw standingErr;
-
-      const standingRows = (rawStandingRows ?? []) as unknown as RawStandingPassRow[];
-      const standingHasMore = !exportAll && standingRows.length > pageSize;
-      const returnStandingRows = exportAll
-        ? standingRows.slice(0, EXPORT_MAX_ROWS)
-        : standingHasMore
-        ? standingRows.slice(0, pageSize)
-        : standingRows;
-      const standingPasses = returnStandingRows.map(mapStandingPass);
-      const lastStandingRow = returnStandingRows[returnStandingRows.length - 1];
-      const standingNextCursor =
-        standingHasMore && lastStandingRow
-          ? encodeCursor(lastStandingRow.created_at, lastStandingRow.id)
-          : null;
-      const standingTotalCount = typeof standingCount === 'number' ? standingCount : standingPasses.length;
-
-      return jsonResponse(200, {
-        mode: 'standing',
-        standingPasses,
-        nextCursor: standingNextCursor,
-        hasMore: standingHasMore,
-        totalCount: standingTotalCount,
-        total: standingTotalCount,
-        truncated: exportAll && standingTotalCount > EXPORT_MAX_ROWS,
-        passes: [],
-        offlineRecords: [],
+      const standingPayload = await listStandingVisitorPasses(admin, {
+        statusParam,
+        searchParam,
+        decodedCursor,
+        pageSize,
+        exportAll,
       });
+      return jsonResponse(200, standingPayload);
     }
 
     // Fetch school operating hours and timezone configuration (with safe fallback for test mocks)
@@ -1096,105 +921,8 @@ async function handlePost(request: Request): Promise<Response> {
     try {
       const { admin } = getServerSupabaseClients();
       const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
-
-      const secret = process.env.PASS_TOKEN_SECRET?.trim();
-      if (!secret || secret.length < 32) {
-        console.error('PASS_TOKEN_SECRET missing or insecure');
-        return jsonResponse(503, { error: 'pass_token_secret_unavailable' });
-      }
-
-      const requestId = randomUUID();
-      const qrToken = createHmac('sha256', secret)
-        .update(`${actor.id}:${requestId}`)
-        .digest('base64url');
-      const tokenDigest = createHash('sha256').update(qrToken).digest('hex');
-
-      const canonicalContact = normalizePhMobile(parsed.data.contactNumber) ?? parsed.data.contactNumber.trim();
-
-      let normalizedPlateDisplay: string | null = null;
-      let normalizedPlateKey: string | null = null;
-      if (parsed.data.vehicle) {
-        const plateResult = normalizeVehiclePlate(parsed.data.vehicle.plateNumber);
-        if (!plateResult.valid || !plateResult.plateKey) {
-          return jsonResponse(422, {
-            error: 'invalid_vehicle_plate',
-            message: plateResult.error || 'Please enter a valid vehicle plate number.',
-          });
-        }
-        normalizedPlateDisplay = plateResult.displayPlate;
-        normalizedPlateKey = plateResult.plateKey;
-      }
-
-      let resolvedValidUntil: string | null = parsed.data.validUntil ?? null;
-      if (!resolvedValidUntil && typeof parsed.data.validityDays === 'number') {
-        resolvedValidUntil = new Date(Date.now() + parsed.data.validityDays * 86_400_000).toISOString();
-      }
-
-      const { data: rpcData, error: rpcError } = await admin
-        .schema('api')
-        .rpc('issue_standing_visitor_pass', {
-          requested_actor_id: actor.id,
-          requested_token_digest: tokenDigest,
-          requested_full_name: parsed.data.fullName,
-          requested_contact_number: canonicalContact,
-          requested_category: parsed.data.category,
-          requested_purpose: parsed.data.purpose,
-          requested_returning_profile_id: parsed.data.returningProfileId ?? null,
-          requested_email: parsed.data.email ?? null,
-          requested_home_address: parsed.data.homeAddress ?? null,
-          requested_gender: parsed.data.gender ?? null,
-          requested_label: parsed.data.label ?? null,
-          requested_valid_until: resolvedValidUntil,
-          requested_allow_after_hours: parsed.data.allowAfterHours,
-          requested_allowed_gate: parsed.data.allowedGate ?? null,
-          requested_vehicle_type: parsed.data.vehicle?.vehicleType ?? null,
-          requested_plate_number: normalizedPlateDisplay,
-          requested_plate_key: normalizedPlateKey,
-          requested_vehicle_color: parsed.data.vehicle?.color ?? null,
-          requested_vehicle_make_model: parsed.data.vehicle?.makeModel ?? null,
-          requested_notes: parsed.data.notes ?? null,
-          requested_request_id: requestId,
-        });
-
-      if (rpcError) {
-        const code = (rpcError as { code?: string }).code;
-        const msg = String(rpcError.message || '');
-        if (code === '42501') {
-          return jsonResponse(403, { error: msg || 'forbidden', message: msg });
-        }
-        if (code === 'P0002') {
-          return jsonResponse(404, { error: msg || 'not_found', message: msg });
-        }
-        if (code === '23514') {
-          return jsonResponse(409, { error: msg || 'conflict', message: msg });
-        }
-        if (code === '22023') {
-          return jsonResponse(400, { error: msg || 'invalid_request', message: msg });
-        }
-        throw rpcError;
-      }
-
-      const issuedRow = (Array.isArray(rpcData) ? rpcData[0] : rpcData) as { standing_pass_id?: string } | null;
-      const standingPassId = issuedRow?.standing_pass_id;
-      if (!standingPassId) {
-        return jsonResponse(500, { error: 'standing_pass_issue_failed', message: 'Missing standing_pass_id from RPC.' });
-      }
-
-      const { data: createdRow, error: fetchErr } = await admin
-        .from('standing_visitor_passes')
-        .select(STANDING_PASS_SELECT_COLUMNS)
-        .eq('id', standingPassId)
-        .maybeSingle();
-
-      if (fetchErr) throw fetchErr;
-      if (!createdRow) {
-        return jsonResponse(500, { error: 'standing_pass_not_found_after_issue' });
-      }
-
-      return jsonResponse(201, {
-        standingPass: mapStandingPass(createdRow as unknown as RawStandingPassRow),
-        qrToken,
-      });
+      const result = await issueStandingVisitorPass(admin, actor.id, parsed.data);
+      return jsonResponse(result.status, result.body);
     } catch (error) {
       if (error instanceof HttpError) return jsonResponse(error.status, { error: error.code });
       console.error('Standing pass issuance failed.', JSON.stringify(extractErrorDiagnostics(error)));
@@ -1216,36 +944,8 @@ async function handlePost(request: Request): Promise<Response> {
     try {
       const { admin } = getServerSupabaseClients();
       const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
-
-      const { data, error } = await admin
-        .schema('api')
-        .rpc('update_standing_visitor_pass_status', {
-          requested_actor_id: actor.id,
-          requested_standing_pass_id: parsed.data.standingPassId,
-          requested_status: parsed.data.status,
-          requested_reason: parsed.data.reason ?? null,
-          requested_request_id: randomUUID(),
-        });
-
-      if (error) {
-        const code = (error as { code?: string }).code;
-        const msg = String(error.message || '');
-        if (code === '42501') {
-          return jsonResponse(403, { error: msg || 'forbidden', message: msg });
-        }
-        if (code === 'P0002') {
-          return jsonResponse(404, { error: msg || 'standing_pass_not_found', message: msg });
-        }
-        if (code === '23514') {
-          return jsonResponse(409, { error: msg || 'revoked_standing_pass_cannot_be_reactivated', message: msg });
-        }
-        if (code === '22023') {
-          return jsonResponse(400, { error: msg || 'invalid_request', message: msg });
-        }
-        throw error;
-      }
-
-      return jsonResponse(200, (data ?? { id: parsed.data.standingPassId, status: parsed.data.status }) as Record<string, unknown>);
+      const result = await updateStandingVisitorPassStatus(admin, actor.id, parsed.data);
+      return jsonResponse(result.status, result.body);
     } catch (error) {
       if (error instanceof HttpError) return jsonResponse(error.status, { error: error.code });
       console.error('Standing pass status update failed.', JSON.stringify(extractErrorDiagnostics(error)));

@@ -63,6 +63,7 @@ describe('Service Role Least-Privilege Architecture Contract', () => {
       'sms_logs',
       'staff_profiles',
       'staff_sessions',
+      'standing_visitor_passes',
       'upload_intents',
       'visit_events',
       'visit_vehicle_declarations',

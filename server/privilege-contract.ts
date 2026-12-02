@@ -271,6 +271,12 @@ export const SERVICE_ROLE_TABLE_CONTRACT: Record<string, ServerTablePrivilegeCon
     forbiddenPrivileges: ['UPDATE', 'DELETE'],
     justification: 'Server reads accountability resolutions for visitor reports and audits. Mutations are restricted to api.resolve_visitor_accountability RPC to preserve audit immutability.',
   },
+  standing_visitor_passes: {
+    table: 'standing_visitor_passes',
+    allowedPrivileges: ['SELECT'],
+    forbiddenPrivileges: ['INSERT', 'UPDATE', 'DELETE'],
+    justification: 'Server lists standing passes, checks retention exemptions, and fetches newly issued passes after RPC execution. All mutations are restricted to SECURITY DEFINER api RPCs.',
+  },
 };
 
 /**
@@ -455,4 +461,7 @@ export const SERVER_DIRECT_TABLE_OPERATIONS: DirectServerTableOperation[] = [
   { file: 'server/routes/auth/mfa.ts', table: 'audit_events', operations: ['INSERT'], purpose: 'Record staff.mfa_factor_reset audit event upon MFA factor reset' },
   { file: 'server/sms.ts', table: 'sms_logs', operations: ['SELECT', 'INSERT'], purpose: 'Log outbound SMS activity and count daily sent SMS' },
   { file: 'server/routes/admin/sms.ts', table: 'sms_logs', operations: ['SELECT'], purpose: 'Query SMS logs for admin audit feed' },
+  { file: 'server/lib/standingPass.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'List and fetch standing visitor passes after RPC issuance' },
+  { file: 'server/routes/admin/retention-maintenance.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'Protect active standing passes and linked returning profiles from retention purge' },
+  { file: 'server/routes/gate/guard-station-feed.ts', table: 'visit_events', operations: ['SELECT'], purpose: 'Read standing pass entry metadata from scan_entry visit_events' },
 ];

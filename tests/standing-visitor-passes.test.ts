@@ -270,9 +270,11 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
   it('aligns Phase 2 backend routes, retention exemptions, and admin UI contracts', () => {
     const settingsRoute = readFileSync('server/routes/admin/settings.ts', 'utf8');
     const recordsRoute = readFileSync('server/routes/admin/records.ts', 'utf8');
+    const standingLib = readFileSync('server/lib/standingPass.ts', 'utf8');
     const retentionRoute = readFileSync('server/routes/admin/retention-maintenance.ts', 'utf8');
     const guardFeedRoute = readFileSync('server/routes/gate/guard-station-feed.ts', 'utf8');
     const adminSettingsUi = readFileSync('src/pages/AdminSettings.tsx', 'utf8');
+    const adminPageUi = readFileSync('src/pages/AdminPage.tsx', 'utf8');
     const adminRecordsUi = readFileSync('src/pages/AdminRecords.tsx', 'utf8');
     const standingPanelUi = readFileSync('src/components/admin/StandingPassPanel.tsx', 'utf8');
 
@@ -285,15 +287,20 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
     expect(settingsRoute).toContain("action === 'save_standing_pass_settings'");
     expect(settingsRoute).toContain("rpc('save_standing_pass_settings'");
 
-    // Records route: mode=standing, HMAC + SHA-256 digest only, no token_digest selected
+    // Records route delegates standing pass logic to server/lib/standingPass.ts
     expect(recordsRoute).toContain("['standard', 'offline', 'all', 'accountability', 'standing']");
     expect(recordsRoute).toContain("action === 'issue_standing_pass'");
     expect(recordsRoute).toContain("action === 'update_standing_pass_status'");
-    expect(recordsRoute).toContain("rpc('issue_standing_visitor_pass'");
-    expect(recordsRoute).toContain("rpc('update_standing_visitor_pass_status'");
-    expect(recordsRoute).toContain("createHmac('sha256', secret)");
-    expect(recordsRoute).toContain("createHash('sha256').update(qrToken).digest('hex')");
-    const selectCols = recordsRoute.match(/STANDING_PASS_SELECT_COLUMNS = `([\s\S]*?)`;/)?.[1] ?? '';
+    expect(recordsRoute).toContain('listStandingVisitorPasses');
+    expect(recordsRoute).toContain('issueStandingVisitorPass');
+    expect(recordsRoute).toContain('updateStandingVisitorPassStatus');
+
+    // Standing pass server lib: HMAC + SHA-256 digest only, no token_digest selected
+    expect(standingLib).toContain("rpc('issue_standing_visitor_pass'");
+    expect(standingLib).toContain("rpc('update_standing_visitor_pass_status'");
+    expect(standingLib).toContain("createHmac('sha256', secret)");
+    expect(standingLib).toContain("createHash('sha256').update(qrToken).digest('hex')");
+    const selectCols = standingLib.match(/STANDING_PASS_SELECT_COLUMNS = `([\s\S]*?)`;/)?.[1] ?? '';
     expect(selectCols).toContain('public_reference');
     expect(selectCols).not.toContain('token_digest');
 
@@ -302,13 +309,14 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
     expect(retentionRoute).toContain(".in('active_pass_id', visitorPassIds)");
     expect(retentionRoute).toContain(".eq('returning_profile_id', p.id)");
 
-    // Guard station feed linkage
-    expect(guardFeedRoute).toContain('standing_pass_id');
+    // Guard station feed linkage (uses scan_entry visit_events details without widening visitors query)
+    expect(guardFeedRoute).toContain(".from('visit_events')");
     expect(guardFeedRoute).toContain('standingPassId');
-    expect(guardFeedRoute).toContain("from('standing_visitor_passes')");
+    expect(guardFeedRoute).toContain('standingPass: sp');
 
     // UI integration checks
     expect(adminSettingsUi).toContain("action: 'save_standing_pass_settings'");
+    expect(adminPageUi).toContain('/admin/visitors?tab=standing');
     expect(adminRecordsUi).toContain("id: 'standing'");
     expect(adminRecordsUi).toContain('StandingPassPanel');
     expect(standingPanelUi).toContain("action: 'issue_standing_pass'");

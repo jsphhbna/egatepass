@@ -1057,29 +1057,6 @@ export function AdminRecords() {
         )}
       </div>
 
-      {/* Tab Navigation */}
-      <div className="flex flex-wrap gap-1.5 border-b border-[var(--color-border)] pb-3 print:hidden" role="tablist" aria-label="Visitor records views">
-        {RECORDS_TABS.map((tab) => {
-          const isActive = currentTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => setSearchParams({ tab: tab.id })}
-              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
-                isActive
-                  ? 'bg-[var(--color-brand)] text-white shadow-xs'
-                  : 'border border-[var(--color-border)] bg-white text-[var(--color-text-secondary)] hover:border-[var(--color-brand)] hover:text-[var(--color-brand)]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
-
       {isStandingTab ? (
         <StandingPassPanel
           prefill={standingPassPrefill}
