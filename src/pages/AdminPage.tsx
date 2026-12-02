@@ -25,6 +25,7 @@ import { RouteErrorBoundary } from '@/components/RouteErrorBoundary';
 interface NavChildItem {
   to: string;
   label: string;
+  superAdminOnly?: boolean;
 }
 
 interface NavGroupItem {
@@ -54,7 +55,7 @@ const navGroups: NavGroupItem[] = [
     basePath: '/admin/visitors',
     children: [
       { to: '/admin/visitors?tab=search', label: 'Search & Records' },
-      { to: '/admin/visitors?tab=standing', label: 'Standing Passes' },
+      { to: '/admin/visitors?tab=standing', label: 'Standing Passes', superAdminOnly: true },
       { to: '/admin/visitors?tab=reports', label: 'Visitor Reports' },
       { to: '/admin/visitors?tab=offline', label: 'Offline Mode Recorded' },
     ],
@@ -273,7 +274,9 @@ export function AdminPage() {
 
                       {isExpanded && item.children && (
                         <div className="ml-5 pl-2 mt-1 border-l border-white/15 space-y-1">
-                          {item.children.map((child) => {
+                          {item.children
+                            .filter((child) => !child.superAdminOnly || isSuperAdmin(role))
+                            .map((child) => {
                             const currentFull = location.pathname + location.search;
                             const isChildActive =
                               child.to.includes('tab=overview')

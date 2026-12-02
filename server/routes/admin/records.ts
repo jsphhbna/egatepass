@@ -436,6 +436,12 @@ async function handleGet(request: Request): Promise<Response> {
     const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
 
     if (mode === 'standing') {
+      if (actor.role !== 'superadmin') {
+        return jsonResponse(403, {
+          error: 'superadmin_required',
+          message: 'Only Super Admins can view and manage standing visitor passes.',
+        });
+      }
       const standingPayload = await listStandingVisitorPasses(admin, {
         statusParam,
         searchParam,
@@ -920,7 +926,7 @@ async function handlePost(request: Request): Promise<Response> {
 
     try {
       const { admin } = getServerSupabaseClients();
-      const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
+      const actor = await requireStaffActor(admin, token, ['superadmin']);
       const result = await issueStandingVisitorPass(admin, actor.id, parsed.data);
       return jsonResponse(result.status, result.body);
     } catch (error) {
@@ -943,7 +949,7 @@ async function handlePost(request: Request): Promise<Response> {
 
     try {
       const { admin } = getServerSupabaseClients();
-      const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
+      const actor = await requireStaffActor(admin, token, ['superadmin']);
       const result = await updateStandingVisitorPassStatus(admin, actor.id, parsed.data);
       return jsonResponse(result.status, result.body);
     } catch (error) {
