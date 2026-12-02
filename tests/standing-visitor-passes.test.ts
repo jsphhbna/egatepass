@@ -287,8 +287,9 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
     expect(settingsRoute).toContain("action === 'save_standing_pass_settings'");
     expect(settingsRoute).toContain("rpc('save_standing_pass_settings'");
 
-    // Records route delegates standing pass logic to server/lib/standingPass.ts
+    // Records route delegates standing pass logic to server/lib/standingPass.ts and enforces superadmin-only access
     expect(recordsRoute).toContain("['standard', 'offline', 'all', 'accountability', 'standing']");
+    expect(recordsRoute).toContain("actor.role !== 'superadmin'");
     expect(recordsRoute).toContain("action === 'issue_standing_pass'");
     expect(recordsRoute).toContain("action === 'update_standing_pass_status'");
     expect(recordsRoute).toContain('listStandingVisitorPasses');
@@ -316,8 +317,9 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
 
     // UI integration checks
     expect(adminSettingsUi).toContain("action: 'save_standing_pass_settings'");
-    expect(adminPageUi).toContain('/admin/visitors?tab=standing');
+    expect(adminPageUi).toContain("{ to: '/admin/visitors?tab=standing', label: 'Standing Passes', superAdminOnly: true }");
     expect(adminRecordsUi).toContain("id: 'standing'");
+    expect(adminRecordsUi).toContain('isSuperAdmin(role)');
     expect(adminRecordsUi).toContain('StandingPassPanel');
     expect(standingPanelUi).toContain("action: 'issue_standing_pass'");
     expect(standingPanelUi).toContain("action: 'update_standing_pass_status'");
@@ -462,6 +464,19 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
     const token1 = createHmac('sha256', 'test-secret-at-least-32-chars-long').update('sp-1').digest('base64url');
     const digest1 = sha256Hex(token1);
 
+    // Non-superadmin regular admin must be rejected
+    await expect(
+      db.query(
+        `select * from api.issue_standing_visitor_pass(
+          requested_actor_id => $1::uuid,
+          requested_token_digest => $2::text,
+          requested_full_name => $3::text,
+          requested_contact_number => $4::text
+        );`,
+        [adminId, digest1, 'Elena Reyes', '+639171112233']
+      )
+    ).rejects.toThrow(/super administrator required/);
+
     const issue1 = await db.query<{
       standing_pass_id: string;
       public_reference: string;
@@ -480,7 +495,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_label => $8::text,
         requested_valid_until => null
       );`,
-      [adminId, digest1, 'Elena Reyes', '+639171112233', 'parent_guardian', 'Daily Pick-up', returningProfileId, 'Grade 7 Parent']
+      [superadminId, digest1, 'Elena Reyes', '+639171112233', 'parent_guardian', 'Daily Pick-up', returningProfileId, 'Grade 7 Parent']
     );
 
     expect(issue1.rows.length).toBe(1);
@@ -508,7 +523,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
           requested_contact_number => $4::text,
           requested_returning_profile_id => $5::uuid
         );`,
-        [adminId, digest2, 'Elena Reyes', '+639171112233', returningProfileId]
+        [superadminId, digest2, 'Elena Reyes', '+639171112233', returningProfileId]
       )
     ).rejects.toThrow(/max_active_standing_passes_reached/);
 
@@ -533,7 +548,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_contact_number => $4::text,
         requested_returning_profile_id => $5::uuid
       );`,
-      [adminId, digest2, 'Elena Reyes', '+639171112233', returningProfileId]
+      [superadminId, digest2, 'Elena Reyes', '+639171112233', returningProfileId]
     );
     expect(issue2.rows[0].standing_pass_id).toBeDefined();
   }, 60000);
@@ -541,7 +556,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
   it('supports multi-use entry -> inside -> exit -> exited -> second entry -> inside flow in api.scan_pass', async () => {
     const db = new PGlite();
     await applyAllMigrations(db);
-    const { adminId, entryGate1Id, exitGate1Id } = await seedActors(db);
+    const { superadminId, entryGate1Id, exitGate1Id } = await seedActors(db);
 
     const qrToken = createHmac('sha256', 'test-secret-at-least-32-chars-long').update('multi-use-1').digest('base64url');
     const digest = sha256Hex(qrToken);
@@ -560,7 +575,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_plate_key => $10::text,
         requested_vehicle_color => $11::text
       );`,
-      [adminId, digest, 'Carlos Mendoza', '+639181234567', 'supplier_delivery', 'Water Delivery', 'Campus Water Supply', 'van', 'XYZ 7890', 'XYZ7890', 'White']
+      [superadminId, digest, 'Carlos Mendoza', '+639181234567', 'supplier_delivery', 'Water Delivery', 'Campus Water Supply', 'van', 'XYZ 7890', 'XYZ7890', 'White']
     );
     const standingPassId = issued.rows[0].standing_pass_id;
 
@@ -665,7 +680,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_category => 'contractor',
         requested_allowed_gate => 'Gate 1'
       );`,
-      [adminId, digestGateRestricted]
+      [superadminId, digestGateRestricted]
     );
     const restrictedId = restrictedIssued.rows[0].standing_pass_id;
 
@@ -678,10 +693,18 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
     expect(wrongGateScan.rows[0].result_status).toBe('restricted_gate');
     expect(wrongGateScan.rows[0].code).toBe('wrong_gate');
 
+    // Non-superadmin regular admin cannot suspend or revoke standing passes
+    await expect(
+      db.query(
+        `select api.update_standing_visitor_pass_status($1::uuid, $2::uuid, 'suspended', 'Unauthorized attempt', gen_random_uuid());`,
+        [adminId, restrictedId]
+      )
+    ).rejects.toThrow(/super administrator required/);
+
     // 2. suspended denial & reactivation
     await db.query(
       `select api.update_standing_visitor_pass_status($1::uuid, $2::uuid, 'suspended', 'Pending review', gen_random_uuid());`,
-      [adminId, restrictedId]
+      [superadminId, restrictedId]
     );
     const suspendedScan = await db.query<{ ok: boolean; result_status: string; code: string }>(
       `select * from api.scan_pass($1::uuid, $2::text, 'entry'::public.device_type, gen_random_uuid());`,
@@ -694,7 +717,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
     // 3. revoked denial & permanent non-reactivation
     await db.query(
       `select api.update_standing_visitor_pass_status($1::uuid, $2::uuid, 'revoked', 'Contract ended', gen_random_uuid());`,
-      [adminId, restrictedId]
+      [superadminId, restrictedId]
     );
     const revokedScan = await db.query<{ ok: boolean; result_status: string; code: string }>(
       `select * from api.scan_pass($1::uuid, $2::text, 'entry'::public.device_type, gen_random_uuid());`,
@@ -707,7 +730,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
     await expect(
       db.query(
         `select api.update_standing_visitor_pass_status($1::uuid, $2::uuid, 'active', 'Try reactivate', gen_random_uuid());`,
-        [adminId, restrictedId]
+        [superadminId, restrictedId]
       )
     ).rejects.toThrow(/revoked_standing_pass_cannot_be_reactivated/);
 
@@ -746,7 +769,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_contact_number => '+639170002222',
         requested_allow_after_hours => false
       );`,
-      [adminId, digestHours]
+      [superadminId, digestHours]
     );
 
     await db.query(
@@ -757,7 +780,7 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
         requested_contact_number => '+639170003333',
         requested_allow_after_hours => true
       );`,
-      [adminId, digestAfterHours]
+      [superadminId, digestAfterHours]
     );
 
     const outsideHoursScan = await db.query<{ ok: boolean; result_status: string; code: string }>(

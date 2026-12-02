@@ -13,6 +13,7 @@ import { collectCursorPages, EXPORT_MAX_ROWS } from '@/lib/completeExport';
 import { exportReportToCsv, exportReportToExcel, exportReportToPdf } from '@/lib/reportExport';
 import { asAppTimestamp } from '@/lib/timestamp';
 import { getAccessToken } from '@/services/auth';
+import { isSuperAdmin } from '@/lib/permissions';
 
 export type HoldLookupState =
   | { status: 'loading'; passId?: string; visitorId?: string }
@@ -255,6 +256,7 @@ const RECORDS_TABS: ReadonlyArray<{ id: RecordsTab; label: string }> = [
 
 export function AdminRecords() {
   const { role } = useAuth();
+  const canManageStandingPasses = isSuperAdmin(role);
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
   const currentTab: RecordsTab =
@@ -1017,6 +1019,15 @@ export function AdminRecords() {
         </div>
         {!isReportsTab && !isStandingTab && (
           <div className="flex flex-wrap items-center gap-2 print:hidden">
+            {canManageStandingPasses && (
+              <Button
+                onClick={() => setSearchParams({ tab: 'standing' })}
+                variant="primary"
+                icon={<Award className="h-4 w-4" />}
+              >
+                Standing Passes (QR)
+              </Button>
+            )}
             <Button
               onClick={() => window.print()}
               variant="secondary"
@@ -1058,10 +1069,22 @@ export function AdminRecords() {
       </div>
 
       {isStandingTab ? (
-        <StandingPassPanel
-          prefill={standingPassPrefill}
-          onPrefillConsumed={handleClearStandingPrefill}
-        />
+        canManageStandingPasses ? (
+          <StandingPassPanel
+            prefill={standingPassPrefill}
+            onPrefillConsumed={handleClearStandingPrefill}
+          />
+        ) : (
+          <Card className="p-8 text-center">
+            <ShieldAlert className="mx-auto h-10 w-10 text-amber-600" aria-hidden="true" />
+            <h2 className="mt-3 text-lg font-bold text-[var(--color-text-primary)]">
+              Super Admin Access Required
+            </h2>
+            <p className="mt-1 text-sm text-[var(--color-text-secondary)]">
+              Only Super Administrators can issue, suspend, or revoke Standing / Frequent Visitor QR passes.
+            </p>
+          </Card>
+        )
       ) : isReportsTab ? (
         <VisitorReportsView onSelectPass={handleSelectPass} userRole={role} />
       ) : (
@@ -1450,7 +1473,7 @@ export function AdminRecords() {
                   </DataTableCell>
                   <DataTableCell className="text-right print:hidden">
                     <div className="flex items-center justify-end gap-1.5">
-                      {pass.returningProfileId && !pass.standingPassId && (
+                      {canManageStandingPasses && !pass.standingPassId && (
                         <Button
                           variant="secondary"
                           size="sm"
@@ -1506,7 +1529,7 @@ export function AdminRecords() {
                 <p className="mt-1 break-words text-sm leading-relaxed text-[var(--color-text-secondary)]">{selectedPass.purpose}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {selectedPass.returningProfileId && !selectedPass.standingPassId && (
+                {canManageStandingPasses && !selectedPass.standingPassId && (
                   <Button
                     type="button"
                     size="sm"
