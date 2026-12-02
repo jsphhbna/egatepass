@@ -228,7 +228,13 @@ async function handleRequest(request: Request): Promise<Response> {
     const visitorIds = Array.from(new Set(passList.map((p) => p.visitor_id)));
     const passIds = passList.map((p) => p.id);
 
-    let visitors: Array<{ id: string; full_name: string; purpose: string; returning_profile_id?: string | null }> = [];
+    let visitors: Array<{
+      id: string;
+      full_name: string;
+      purpose: string;
+      returning_profile_id?: string | null;
+      standing_pass_id?: string | null;
+    }> = [];
     let photoEvidence: Array<{ id: string; visitor_id: string }> = [];
     let vehicles: Array<{
       pass_id: string;
@@ -255,7 +261,7 @@ async function handleRequest(request: Request): Promise<Response> {
     if (visitorIds.length > 0) {
       fetchPromises.push(
         (async () => {
-          const { data, error } = await admin.from('visitors').select('id, full_name, purpose, returning_profile_id').in('id', visitorIds);
+          const { data, error } = await admin.from('visitors').select('id, full_name, purpose, returning_profile_id, standing_pass_id').in('id', visitorIds);
           if (error) throw error;
           visitors = data || [];
         })(),
@@ -358,10 +364,25 @@ async function handleRequest(request: Request): Promise<Response> {
     const personnelMap = new Map(personnel.map((p) => [p.id, p]));
     const officeVisitMap = new Map(officeVisits.map((ov) => [ov.pass_id, ov]));
 
+    const standingPassIds = Array.from(
+      new Set(visitors.map((v) => v.standing_pass_id).filter(Boolean)),
+    ) as string[];
+    let standingPasses: Array<{ id: string; category: string; label: string | null }> = [];
+    if (standingPassIds.length > 0) {
+      const { data: spData, error: spErr } = await admin
+        .from('standing_visitor_passes')
+        .select('id, category, label')
+        .in('id', standingPassIds);
+      if (spErr) throw spErr;
+      standingPasses = spData || [];
+    }
+    const standingPassMap = new Map(standingPasses.map((sp) => [sp.id, sp]));
+
     const entries = passList.map((p) => {
       const v = visitorMap.get(p.visitor_id);
       const veh = vehicleMap.get(p.id);
       const ov = officeVisitMap.get(p.id);
+      const sp = v?.standing_pass_id ? standingPassMap.get(v.standing_pass_id) : null;
       const staffMember = ov?.personnel_id ? personnelMap.get(ov.personnel_id) : null;
       const hostPersonName = staffMember?.name || ov?.requested_person_name || null;
       const hostPersonTitle = staffMember?.title || null;
@@ -379,6 +400,14 @@ async function handleRequest(request: Request): Promise<Response> {
         purpose: ov?.purpose || v?.purpose || '',
         photoEvidenceId: photoMap.get(p.visitor_id) || null,
         gate: p.gate,
+        standingPassId: v?.standing_pass_id ?? null,
+        standingPass: sp
+          ? {
+              id: sp.id,
+              category: sp.category,
+              label: sp.label ?? null,
+            }
+          : null,
         officeVisit: ov
           ? {
               officeName,

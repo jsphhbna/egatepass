@@ -177,4 +177,5 @@ export type AuthActor = StaffAuthActor | DeviceAuthActor;
 
 export * from './office';
 export * from './calendar';
+export * from './standingPass';
 
