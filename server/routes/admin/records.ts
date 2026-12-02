@@ -5,7 +5,13 @@ import { decodeCursorStrict, encodeCursor } from '../../cursor.js';
 import { jsonResponse, readBearerToken } from '../../http.js';
 import { resolveVisitorAccountability, getAccountabilitySummary } from '../../lib/accountability.js';
 import { assignPassExpectedGate } from '../../lib/office.js';
+import {
+  issueStandingVisitorPass,
+  listStandingVisitorPasses,
+  updateStandingVisitorPassStatus,
+} from '../../lib/standingPass.js';
 import { getServerSupabaseClients } from '../../supabase.js';
+import { issueStandingPassSchema, updateStandingPassStatusSchema } from '../../../src/lib/standingPass.js';
 
 const EXPORT_MAX_ROWS = 5000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -119,6 +125,8 @@ interface RawRecordPassRow {
     psgc_province_name?: string | null;
     psgc_region_name?: string | null;
     arrival_mode?: string | null;
+    returning_profile_id?: string | null;
+    standing_pass_id?: string | null;
     visitor_evidence: Array<{ id: string; kind: 'photo' | 'id' }>;
   } | null;
   office_visits?: Array<{
@@ -245,6 +253,8 @@ function mapPass(row: RawRecordPassRow, closingHours = '17:00', nowMs = Date.now
     provinceName: visitor?.psgc_province_name ?? null,
     regionName: visitor?.psgc_region_name ?? null,
     arrivalMode: visitor?.arrival_mode ?? null,
+    returningProfileId: visitor?.returning_profile_id ?? null,
+    standingPassId: visitor?.standing_pass_id ?? null,
     destinationOffice,
     destinationOfficeId,
     attendanceStatus,
@@ -380,10 +390,10 @@ async function handleGet(request: Request): Promise<Response> {
 
   const url = new URL(request.url);
   const modeParam = (url.searchParams.get('mode') || 'standard').trim();
-  if (!['standard', 'offline', 'all', 'accountability'].includes(modeParam)) {
+  if (!['standard', 'offline', 'all', 'accountability', 'standing'].includes(modeParam)) {
     return jsonResponse(400, { error: 'invalid_mode' });
   }
-  const mode = modeParam as 'standard' | 'offline' | 'all' | 'accountability';
+  const mode = modeParam as 'standard' | 'offline' | 'all' | 'accountability' | 'standing';
 
   const statusParam = url.searchParams.get('status')?.trim();
   const categoryParam = url.searchParams.get('category')?.trim();
@@ -424,6 +434,17 @@ async function handleGet(request: Request): Promise<Response> {
     }
     const { admin } = getServerSupabaseClients();
     const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
+
+    if (mode === 'standing') {
+      const standingPayload = await listStandingVisitorPasses(admin, {
+        statusParam,
+        searchParam,
+        decodedCursor,
+        pageSize,
+        exportAll,
+      });
+      return jsonResponse(200, standingPayload);
+    }
 
     // Fetch school operating hours and timezone configuration (with safe fallback for test mocks)
     let closingHours = '17:00';
@@ -496,6 +517,8 @@ async function handleGet(request: Request): Promise<Response> {
             psgc_province_name,
             psgc_region_name,
             arrival_mode,
+            returning_profile_id,
+            standing_pass_id,
             visitor_evidence (
               id,
               kind
@@ -883,6 +906,53 @@ async function handlePost(request: Request): Promise<Response> {
   if (!token) return jsonResponse(401, { error: 'authentication_required' });
 
   const body = await request.json().catch(() => null);
+
+  if (body && typeof body === 'object' && (body as Record<string, unknown>).action === 'issue_standing_pass') {
+    const { action: _action, ...payloadInput } = body as Record<string, unknown>;
+    const parsed = issueStandingPassSchema.safeParse(payloadInput);
+    if (!parsed.success) {
+      return jsonResponse(400, {
+        error: 'invalid_standing_pass_request',
+        message: 'Request payload failed schema validation.',
+        details: parsed.error.issues,
+      });
+    }
+
+    try {
+      const { admin } = getServerSupabaseClients();
+      const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
+      const result = await issueStandingVisitorPass(admin, actor.id, parsed.data);
+      return jsonResponse(result.status, result.body);
+    } catch (error) {
+      if (error instanceof HttpError) return jsonResponse(error.status, { error: error.code });
+      console.error('Standing pass issuance failed.', JSON.stringify(extractErrorDiagnostics(error)));
+      return jsonResponse(500, { error: 'standing_pass_issue_failed' });
+    }
+  }
+
+  if (body && typeof body === 'object' && (body as Record<string, unknown>).action === 'update_standing_pass_status') {
+    const { action: _action, ...payloadInput } = body as Record<string, unknown>;
+    const parsed = updateStandingPassStatusSchema.safeParse(payloadInput);
+    if (!parsed.success) {
+      return jsonResponse(400, {
+        error: 'invalid_standing_pass_status_request',
+        message: 'Request payload failed schema validation.',
+        details: parsed.error.issues,
+      });
+    }
+
+    try {
+      const { admin } = getServerSupabaseClients();
+      const actor = await requireStaffActor(admin, token, ['admin', 'superadmin']);
+      const result = await updateStandingVisitorPassStatus(admin, actor.id, parsed.data);
+      return jsonResponse(result.status, result.body);
+    } catch (error) {
+      if (error instanceof HttpError) return jsonResponse(error.status, { error: error.code });
+      console.error('Standing pass status update failed.', JSON.stringify(extractErrorDiagnostics(error)));
+      return jsonResponse(500, { error: 'standing_pass_status_update_failed' });
+    }
+  }
+
   const parsed = resolveAccountabilitySchema.safeParse(body);
   if (!parsed.success) {
     return jsonResponse(400, {

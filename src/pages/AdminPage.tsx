@@ -54,6 +54,7 @@ const navGroups: NavGroupItem[] = [
     basePath: '/admin/visitors',
     children: [
       { to: '/admin/visitors?tab=search', label: 'Search & Records' },
+      { to: '/admin/visitors?tab=standing', label: 'Standing Passes' },
       { to: '/admin/visitors?tab=reports', label: 'Visitor Reports' },
       { to: '/admin/visitors?tab=offline', label: 'Offline Mode Recorded' },
     ],

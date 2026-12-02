@@ -228,7 +228,16 @@ async function handleRequest(request: Request): Promise<Response> {
     const visitorIds = Array.from(new Set(passList.map((p) => p.visitor_id)));
     const passIds = passList.map((p) => p.id);
 
-    let visitors: Array<{ id: string; full_name: string; purpose: string; returning_profile_id?: string | null }> = [];
+    let visitors: Array<{
+      id: string;
+      full_name: string;
+      purpose: string;
+      returning_profile_id?: string | null;
+    }> = [];
+    let standingVisitEvents: Array<{
+      pass_id: string | null;
+      details: Record<string, unknown> | null;
+    }> = [];
     let photoEvidence: Array<{ id: string; visitor_id: string }> = [];
     let vehicles: Array<{
       pass_id: string;
@@ -277,6 +286,14 @@ async function handleRequest(request: Request): Promise<Response> {
           const { data, error } = await admin.from('visit_vehicle_declarations').select('pass_id, vehicle_type, plate_number, color, make_model, vehicle_photo_evidence_id, plate_conflict_flag').in('pass_id', passIds);
           if (error) throw error;
           vehicles = data || [];
+        })(),
+        (async () => {
+          const { data } = await admin
+            .from('visit_events')
+            .select('pass_id, details')
+            .in('pass_id', passIds)
+            .eq('event', 'scan_entry');
+          standingVisitEvents = (data || []) as Array<{ pass_id: string | null; details: Record<string, unknown> | null }>;
         })(),
         (async () => {
           const { data, error } = await admin
@@ -358,10 +375,22 @@ async function handleRequest(request: Request): Promise<Response> {
     const personnelMap = new Map(personnel.map((p) => [p.id, p]));
     const officeVisitMap = new Map(officeVisits.map((ov) => [ov.pass_id, ov]));
 
+    const standingPassByPassId = new Map<string, { id: string; category: string; label: string | null }>();
+    for (const evt of standingVisitEvents) {
+      if (!evt.pass_id || !evt.details || typeof evt.details !== 'object') continue;
+      const spId = typeof evt.details.standingPassId === 'string' ? evt.details.standingPassId : null;
+      const category = typeof evt.details.category === 'string' ? evt.details.category : null;
+      const label = typeof evt.details.label === 'string' ? evt.details.label : null;
+      if (spId && category) {
+        standingPassByPassId.set(evt.pass_id, { id: spId, category, label });
+      }
+    }
+
     const entries = passList.map((p) => {
       const v = visitorMap.get(p.visitor_id);
       const veh = vehicleMap.get(p.id);
       const ov = officeVisitMap.get(p.id);
+      const sp = standingPassByPassId.get(p.id) ?? null;
       const staffMember = ov?.personnel_id ? personnelMap.get(ov.personnel_id) : null;
       const hostPersonName = staffMember?.name || ov?.requested_person_name || null;
       const hostPersonTitle = staffMember?.title || null;
@@ -379,6 +408,14 @@ async function handleRequest(request: Request): Promise<Response> {
         purpose: ov?.purpose || v?.purpose || '',
         photoEvidenceId: photoMap.get(p.visitor_id) || null,
         gate: p.gate,
+        standingPassId: sp?.id ?? null,
+        standingPass: sp
+          ? {
+              id: sp.id,
+              category: sp.category,
+              label: sp.label ?? null,
+            }
+          : null,
         officeVisit: ov
           ? {
               officeName,

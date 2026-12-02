@@ -770,6 +770,51 @@ async function handleRequest(request: Request): Promise<Response> {
             continue;
           }
 
+          // Safeguard 5: Protect visitors/passes referenced by standing_visitor_passes.active_pass_id (fail-closed)
+          const { data: visitorPasses, error: visitorPassesErr } = await admin
+            .from('passes')
+            .select('id')
+            .eq('visitor_id', visitor.id);
+
+          if (visitorPassesErr) {
+            metrics.errors.push(`standing_pass_visitor_query_failed_${visitor.id}: ${visitorPassesErr.message}`);
+            await recordReconciliation(
+              admin,
+              'visitor.standing_pass_check_failed',
+              'visitors',
+              visitor.id,
+              visitorPassesErr.message,
+              { protection_type: 'standing_visitor_passes' }
+            ).catch(() => undefined);
+            continue;
+          }
+
+          const visitorPassIds = (visitorPasses ?? []).map((vp: any) => vp.id).filter(Boolean);
+          if (visitorPassIds.length > 0) {
+            const { data: activeStandingLinks, error: standingLinkErr } = await admin
+              .from('standing_visitor_passes')
+              .select('id')
+              .in('active_pass_id', visitorPassIds)
+              .limit(1);
+
+            if (standingLinkErr) {
+              metrics.errors.push(`standing_pass_active_check_failed_${visitor.id}: ${standingLinkErr.message}`);
+              await recordReconciliation(
+                admin,
+                'visitor.standing_pass_check_failed',
+                'visitors',
+                visitor.id,
+                standingLinkErr.message,
+                { protection_type: 'standing_visitor_passes' }
+              ).catch(() => undefined);
+              continue;
+            }
+
+            if (activeStandingLinks && activeStandingLinks.length > 0) {
+              continue;
+            }
+          }
+
           // Anonymize personal fields while preserving relational IDs
           const { error: anonErr } = await admin
             .from('visitors')
@@ -907,6 +952,24 @@ async function handleRequest(request: Request): Promise<Response> {
               if (linkedVisits && linkedVisits.some((ov: any) => isActiveOfficeVisit(ov))) {
                 continue;
               }
+            }
+
+            // Safeguard 5: check active or suspended non-expired standing visitor passes (fail-closed)
+            const { data: standingPasses, error: standingErr } = await admin
+              .from('standing_visitor_passes')
+              .select('id, status, valid_until')
+              .eq('returning_profile_id', p.id)
+              .in('status', ['active', 'suspended']);
+            if (standingErr) {
+              metrics.errors.push(`returning_standing_pass_check_failed_${p.id}: ${standingErr.message}`);
+              continue;
+            }
+            const nowMs = Date.now();
+            const hasActiveStandingPass = (standingPasses ?? []).some(
+              (sp: any) => !sp.valid_until || new Date(sp.valid_until).getTime() > nowMs,
+            );
+            if (hasActiveStandingPass) {
+              continue;
             }
 
             eligibleProfileIds.push(p.id);

@@ -1,11 +1,12 @@
 import { useAuth } from '@/hooks/useAuth';
 import { formatManilaDateTime, formatManilaTime, formatManilaIso, formatManilaFileTimestamp, getManilaDatePresetRange, getManilaDateString, type DatePresetKey } from '@/lib/manilaTime';
 import { getActiveIncidentHoldsForRecord, createIncidentHold, releaseIncidentHold, type IncidentHold } from '@/services/incidentHold';
-import { AlertTriangle, ClipboardCheck, Download, Eye, MapPin, Printer, ShieldAlert, ShieldCheck, RefreshCw, Clock, Check } from 'lucide-react';
+import { AlertTriangle, Award, ClipboardCheck, Download, Eye, MapPin, Printer, ShieldAlert, ShieldCheck, RefreshCw, Clock, Check } from 'lucide-react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Card, Input, Select, Button, DataTable, DataTableHead, DataTableRow, DataTableCell, Modal, StatusBadge, TableSkeletonRows } from '@/components/ui';
 import { AuthenticatedImage } from '@/components/AuthenticatedImage';
+import { StandingPassPanel, type StandingPassPrefill } from '@/components/admin/StandingPassPanel';
 import type { GatePass, PassSource, PassStatus } from '@/types';
 import { toast } from 'sonner';
 import { collectCursorPages, EXPORT_MAX_ROWS } from '@/lib/completeExport';
@@ -55,6 +56,8 @@ interface GatePassWithId extends GatePass {
   isCompleted?: boolean;
   overdueMinutes?: number;
   expectedClosingTime?: string | null;
+  returningProfileId?: string | null;
+  standingPassId?: string | null;
   resolutions?: Array<{
     id: string;
     resolutionType: string;
@@ -122,6 +125,8 @@ interface SerializedRecordPass {
   isCompleted?: boolean;
   overdueMinutes?: number;
   expectedClosingTime?: string | null;
+  returningProfileId?: string | null;
+  standingPassId?: string | null;
   resolutions?: Array<{
     id: string;
     resolutionType: string;
@@ -231,16 +236,33 @@ export function deserializeRecordPass(p: SerializedRecordPass): GatePassWithId {
     isCompleted: Boolean(p.isCompleted),
     overdueMinutes: p.overdueMinutes ?? 0,
     expectedClosingTime: p.expectedClosingTime ?? null,
+    returningProfileId: p.returningProfileId ?? null,
+    standingPassId: p.standingPassId ?? null,
     resolutions: p.resolutions ?? [],
   };
 }
 
+type RecordsTab = 'current' | 'history' | 'search' | 'standing' | 'offline' | 'reports';
+
+const RECORDS_TABS: ReadonlyArray<{ id: RecordsTab; label: string }> = [
+  { id: 'search', label: 'All Records' },
+  { id: 'current', label: 'Currently Inside' },
+  { id: 'history', label: 'Visit History' },
+  { id: 'standing', label: 'Standing Passes' },
+  { id: 'reports', label: 'Visitor Reports' },
+  { id: 'offline', label: 'Offline Mode Recorded' },
+];
+
 export function AdminRecords() {
   const { role } = useAuth();
-  const [searchParams] = useSearchParams();
-  const currentTab = (searchParams.get('tab') as 'current' | 'history' | 'search' | 'offline' | 'reports') || 'search';
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const currentTab: RecordsTab =
+    rawTab && RECORDS_TABS.some((t) => t.id === rawTab) ? (rawTab as RecordsTab) : 'search';
+  const isStandingTab = currentTab === 'standing';
   const isOfflineTab = currentTab === 'offline';
   const isReportsTab = currentTab === 'reports';
+  const [standingPassPrefill, setStandingPassPrefill] = useState<StandingPassPrefill | null>(null);
   const [passes, setPasses] = useState<GatePassWithId[]>([]);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [expectedGateDraft, setExpectedGateDraft] = useState('');
@@ -595,12 +617,45 @@ export function AdminRecords() {
   }
 
   useEffect(() => {
+    if (isStandingTab || isReportsTab) return;
     if (isOfflineTab) {
       void loadOfflineRecords();
     } else {
       void loadRootRecords();
     }
-  }, [isOfflineTab, dateFrom, dateTo, statusFilter, debouncedSearch, offlineStatusFilter, offlineGateFilter]);
+  }, [isStandingTab, isReportsTab, isOfflineTab, dateFrom, dateTo, statusFilter, debouncedSearch, offlineStatusFilter, offlineGateFilter]);
+
+  const handleClearStandingPrefill = useCallback(() => {
+    setStandingPassPrefill(null);
+  }, []);
+
+  function handleGrantStandingPass(pass: GatePassWithId) {
+    const resolvedAddress =
+      [
+        pass.homeBuilding,
+        pass.homeStreet,
+        pass.barangayName,
+        pass.cityName,
+        pass.provinceName,
+        pass.regionName,
+      ]
+        .filter(Boolean)
+        .join(', ') ||
+      pass.homeAddress ||
+      null;
+
+    setStandingPassPrefill({
+      returningProfileId: pass.returningProfileId ?? null,
+      fullName: pass.visitorName,
+      contactNumber: pass.contactNumber ?? '',
+      email: pass.email ?? null,
+      homeAddress: resolvedAddress,
+      gender: pass.gender ?? null,
+      purpose: pass.purpose,
+    });
+    handleClosePassModal();
+    setSearchParams({ tab: 'standing' });
+  }
 
   const filteredPasses = passes;
 
@@ -942,17 +997,25 @@ export function AdminRecords() {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[var(--color-text-primary)]">
-            {isReportsTab ? 'Visitor Reports' : isOfflineTab ? 'Emergency Offline Gate Records' : 'Visitor Records'}
+            {isStandingTab
+              ? 'Standing / Frequent Visitor Passes'
+              : isReportsTab
+              ? 'Visitor Reports'
+              : isOfflineTab
+              ? 'Emergency Offline Gate Records'
+              : 'Visitor Records'}
           </h1>
           <p className="text-sm text-[var(--color-text-secondary)] mt-1">
-            {isReportsTab
+            {isStandingTab
+              ? 'Issue, monitor, and revoke reusable QR passes for authorized frequent campus visitors'
+              : isReportsTab
               ? 'Detailed institutional visitor compliance and operational exception reports'
               : isOfflineTab
               ? 'Review, reconcile, and audit emergency offline entries recorded during connectivity loss'
               : 'View and export gate pass history'}
           </p>
         </div>
-        {!isReportsTab && (
+        {!isReportsTab && !isStandingTab && (
           <div className="flex flex-wrap items-center gap-2 print:hidden">
             <Button
               onClick={() => window.print()}
@@ -994,7 +1057,12 @@ export function AdminRecords() {
         )}
       </div>
 
-      {isReportsTab ? (
+      {isStandingTab ? (
+        <StandingPassPanel
+          prefill={standingPassPrefill}
+          onPrefillConsumed={handleClearStandingPrefill}
+        />
+      ) : isReportsTab ? (
         <VisitorReportsView onSelectPass={handleSelectPass} userRole={role} />
       ) : (
         <>
@@ -1343,7 +1411,15 @@ export function AdminRecords() {
               filteredPasses.map((pass) => (
                 <DataTableRow key={pass.id} className="print:hover:bg-transparent">
                   <DataTableCell className="print:px-2">
-                    <p className="font-bold text-[var(--color-text-primary)]">{pass.visitorName}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-bold text-[var(--color-text-primary)]">{pass.visitorName}</p>
+                      {pass.standingPassId && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          <Award className="h-3 w-3" aria-hidden="true" />
+                          Standing Pass
+                        </span>
+                      )}
+                    </div>
                     <p className="text-sm font-medium text-[var(--color-text-secondary)] line-clamp-1">{pass.purpose}</p>
                   </DataTableCell>
                   <DataTableCell className="print:px-2">
@@ -1373,9 +1449,21 @@ export function AdminRecords() {
                     {pass.timeOut ? formatManilaTime(pass.timeOut.toMillis()) : '—'}
                   </DataTableCell>
                   <DataTableCell className="text-right print:hidden">
-                    <Button variant="ghost" size="sm" onClick={() => void handleSelectPass(pass)} icon={<Eye className="h-4 w-4" aria-hidden="true" />}>
-                      View
-                    </Button>
+                    <div className="flex items-center justify-end gap-1.5">
+                      {pass.returningProfileId && !pass.standingPassId && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleGrantStandingPass(pass)}
+                          icon={<Award className="h-3.5 w-3.5" aria-hidden="true" />}
+                        >
+                          Grant Standing Pass
+                        </Button>
+                      )}
+                      <Button variant="ghost" size="sm" onClick={() => void handleSelectPass(pass)} icon={<Eye className="h-4 w-4" aria-hidden="true" />}>
+                        View
+                      </Button>
+                    </div>
                   </DataTableCell>
                 </DataTableRow>
               ))
@@ -1406,10 +1494,31 @@ export function AdminRecords() {
           <div className="space-y-6">
             <div className="flex flex-col gap-3 border-b border-[var(--color-border)] pb-5 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0">
-                <h3 className="break-words text-xl font-bold text-[var(--color-text-primary)]">{selectedPass.visitorName}</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="break-words text-xl font-bold text-[var(--color-text-primary)]">{selectedPass.visitorName}</h3>
+                  {selectedPass.standingPassId && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                      <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                      Standing Pass Visit
+                    </span>
+                  )}
+                </div>
                 <p className="mt-1 break-words text-sm leading-relaxed text-[var(--color-text-secondary)]">{selectedPass.purpose}</p>
               </div>
-              <StatusBadge status={selectedPass.status} />
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedPass.returningProfileId && !selectedPass.standingPassId && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    icon={<Award className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => handleGrantStandingPass(selectedPass)}
+                  >
+                    Grant Standing Pass
+                  </Button>
+                )}
+                <StatusBadge status={selectedPass.status} />
+              </div>
             </div>
 
             <dl className="grid gap-4 rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 sm:grid-cols-2">

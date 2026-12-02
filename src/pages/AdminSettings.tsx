@@ -21,6 +21,7 @@ import {
   Smartphone,
   Radio,
   ArrowRight,
+  BadgeCheck,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button, Card, Input, Select, ConfirmModal, Modal, FormField, Skeleton } from '@/components/ui';
@@ -29,11 +30,17 @@ import { PasswordResetCard } from '@/components/ChangePasswordCard';
 import { AccountMfaCard } from '@/components/auth/AccountMfaCard';
 import { DEFAULT_REJECTION_REASONS, normalizeVisitPurposes } from '@/lib/settingsDefaults';
 import type { VisitPurposeOption } from '@/types';
+import type { StandingPassPolicySettings } from '@/types/standingPass';
 import { useAuth } from '@/hooks/useAuth';
 import { isSuperAdmin } from '@/lib/permissions';
 import { getAccessToken } from '@/services/auth';
 import { DEFAULT_WORKING_HOURS, normalizeWorkingHours } from '@/lib/workingHours';
 import { DEFAULT_RETENTION_POLICY, normalizeRetentionPolicy } from '@/lib/retentionPolicy';
+import {
+  DEFAULT_STANDING_PASS_POLICY,
+  STANDING_PASS_VALIDITY_PRESETS,
+  standingPassPolicySchema,
+} from '@/lib/standingPass';
 import {
   createRetentionInputValues,
   getRetentionInputError,
@@ -43,6 +50,66 @@ import {
 } from '@/lib/retentionInput';
 
 export type PeakModeScope = 'off' | 'portal' | 'kiosk' | 'both';
+
+const STANDING_PASS_PRESET_DAYS: readonly number[] = STANDING_PASS_VALIDITY_PRESETS
+  .map((preset) => preset.days)
+  .filter((days): days is number => typeof days === 'number');
+
+function resolveStandingPassValidityPresetMode(days: number | null): string {
+  if (days === null) return 'never';
+  if (STANDING_PASS_PRESET_DAYS.includes(days)) return String(days);
+  return 'custom';
+}
+
+function normalizeStandingPassPolicy(data: unknown): StandingPassPolicySettings {
+  const root = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {};
+  const nested =
+    typeof root.standingPassPolicy === 'object' && root.standingPassPolicy !== null
+      ? (root.standingPassPolicy as Record<string, unknown>)
+      : {};
+  const definedRoot = Object.fromEntries(
+    Object.entries(root).filter(([, value]) => value !== undefined)
+  );
+  const source: Record<string, unknown> = { ...nested, ...definedRoot };
+
+  const standingPassesEnabled =
+    typeof source.standingPassesEnabled === 'boolean'
+      ? source.standingPassesEnabled
+      : DEFAULT_STANDING_PASS_POLICY.standingPassesEnabled;
+
+  const rawValidity = 'standingPassDefaultValidityDays' in source
+    ? source.standingPassDefaultValidityDays
+    : undefined;
+  const standingPassDefaultValidityDays =
+    rawValidity === null
+      ? null
+      : typeof rawValidity === 'number' &&
+          Number.isInteger(rawValidity) &&
+          rawValidity >= 1 &&
+          rawValidity <= 3650
+        ? rawValidity
+        : DEFAULT_STANDING_PASS_POLICY.standingPassDefaultValidityDays;
+
+  const standingPassEnforceCampusHours =
+    typeof source.standingPassEnforceCampusHours === 'boolean'
+      ? source.standingPassEnforceCampusHours
+      : DEFAULT_STANDING_PASS_POLICY.standingPassEnforceCampusHours;
+
+  const standingPassMaxActivePerProfile =
+    typeof source.standingPassMaxActivePerProfile === 'number' &&
+    Number.isInteger(source.standingPassMaxActivePerProfile) &&
+    source.standingPassMaxActivePerProfile >= 1 &&
+    source.standingPassMaxActivePerProfile <= 5
+      ? source.standingPassMaxActivePerProfile
+      : DEFAULT_STANDING_PASS_POLICY.standingPassMaxActivePerProfile;
+
+  return {
+    standingPassesEnabled,
+    standingPassDefaultValidityDays,
+    standingPassEnforceCampusHours,
+    standingPassMaxActivePerProfile,
+  };
+}
 
 export function tryAcquireSettingsMutation(inFlightRef: { current: boolean }, busy: boolean): boolean {
   if (inFlightRef.current || busy) return false;
@@ -68,11 +135,21 @@ export function AdminSettings() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingStandingPassPolicy, setSavingStandingPassPolicy] = useState(false);
   const [purging, setPurging] = useState(false);
   const [calculatingPurge, setCalculatingPurge] = useState(false);
 
-  const settingsBusy = saving || purging || calculatingPurge;
+  const settingsBusy = saving || purging || calculatingPurge || savingStandingPassPolicy;
   const settingsMutationInFlightRef = useRef(false);
+
+  const [standingPassPolicy, setStandingPassPolicy] = useState<StandingPassPolicySettings>(
+    DEFAULT_STANDING_PASS_POLICY
+  );
+  const [standingPassValidityPreset, setStandingPassValidityPreset] = useState<string>(() =>
+    resolveStandingPassValidityPresetMode(DEFAULT_STANDING_PASS_POLICY.standingPassDefaultValidityDays)
+  );
+  const [standingPassCustomDays, setStandingPassCustomDays] = useState<string>('90');
+  const [standingPassPolicyError, setStandingPassPolicyError] = useState<string | null>(null);
 
   const [settings, setSettings] = useState({
     ...DEFAULT_RETENTION_POLICY,
@@ -360,6 +437,16 @@ export function AdminSettings() {
           },
         });
         setRetentionInputs(createRetentionInputValues(retentionPolicy));
+        const loadedStandingPolicy = normalizeStandingPassPolicy(data);
+        const loadedPresetMode = resolveStandingPassValidityPresetMode(
+          loadedStandingPolicy.standingPassDefaultValidityDays
+        );
+        setStandingPassPolicy(loadedStandingPolicy);
+        setStandingPassValidityPreset(loadedPresetMode);
+        if (loadedPresetMode === 'custom' && loadedStandingPolicy.standingPassDefaultValidityDays !== null) {
+          setStandingPassCustomDays(String(loadedStandingPolicy.standingPassDefaultValidityDays));
+        }
+        setStandingPassPolicyError(null);
         setLoadError(null);
         return { ok: true };
       } else {
@@ -513,6 +600,119 @@ export function AdminSettings() {
       toast.error(errMsg);
     } finally {
       setSaving(false);
+      settingsMutationInFlightRef.current = false;
+    }
+  }
+
+  async function handleSaveStandingPassPolicy() {
+    if (!canManageSecuritySettings) {
+      const msg = 'Only a Super Admin can update Standing / Frequent Visitor Pass policy.';
+      setStandingPassPolicyError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (settingsMutationInFlightRef.current || settingsBusy) return;
+
+    let resolvedValidityDays: number | null;
+    if (standingPassValidityPreset === 'never') {
+      resolvedValidityDays = null;
+    } else if (standingPassValidityPreset === 'custom') {
+      const trimmed = standingPassCustomDays.trim();
+      const parsedDays = Number(trimmed);
+      if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+        const msg = 'Custom default validity must be a whole number between 1 and 3,650 days.';
+        setStandingPassPolicyError(msg);
+        toast.error(msg);
+        return;
+      }
+      resolvedValidityDays = parsedDays;
+    } else {
+      resolvedValidityDays = Number(standingPassValidityPreset);
+    }
+
+    const validation = standingPassPolicySchema.safeParse({
+      standingPassesEnabled: standingPassPolicy.standingPassesEnabled,
+      standingPassDefaultValidityDays: resolvedValidityDays,
+      standingPassEnforceCampusHours: standingPassPolicy.standingPassEnforceCampusHours,
+      standingPassMaxActivePerProfile: standingPassPolicy.standingPassMaxActivePerProfile,
+    });
+
+    if (!validation.success) {
+      const msg = validation.error.issues[0]?.message || 'Invalid standing pass policy settings.';
+      setStandingPassPolicyError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    settingsMutationInFlightRef.current = true;
+    setSavingStandingPassPolicy(true);
+    setStandingPassPolicyError(null);
+
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Your session has expired. Please sign in again.');
+
+      const response = await fetch('/api/admin/settings', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'save_standing_pass_settings',
+          ...validation.data,
+        }),
+      });
+
+      const result = (await response.json().catch(() => null)) as
+        | ({
+            error?: string;
+            message?: string;
+            details?: Array<{ path?: Array<string | number>; message?: string }>;
+          } & Partial<StandingPassPolicySettings>)
+        | null;
+
+      if (!response.ok) {
+        const firstIssue = Array.isArray(result?.details) ? result.details[0] : undefined;
+        const issueDetail = firstIssue?.message
+          ? firstIssue.path?.length
+            ? `${firstIssue.path.join('.')}: ${firstIssue.message}`
+            : firstIssue.message
+          : null;
+        throw new Error(
+          issueDetail ||
+            result?.message ||
+            result?.error ||
+            `Failed to save standing pass policy (HTTP ${response.status})`
+        );
+      }
+
+      const savedPolicy = normalizeStandingPassPolicy(result ?? validation.data);
+      const savedPresetMode = resolveStandingPassValidityPresetMode(
+        savedPolicy.standingPassDefaultValidityDays
+      );
+      setStandingPassPolicy(savedPolicy);
+      setStandingPassValidityPreset(savedPresetMode);
+      if (savedPresetMode === 'custom' && savedPolicy.standingPassDefaultValidityDays !== null) {
+        setStandingPassCustomDays(String(savedPolicy.standingPassDefaultValidityDays));
+      }
+      setStandingPassPolicyError(null);
+      toast.success('Standing / Frequent Visitor Pass policy saved successfully');
+
+      const refreshed = await loadSettings({ background: true });
+      if (!refreshed.ok && refreshed.error) {
+        const refreshMsg = `Standing pass policy saved, but reloading latest configuration failed: ${refreshed.error}`;
+        setStandingPassPolicyError(refreshMsg);
+        toast.warning(refreshMsg);
+      }
+    } catch (err) {
+      console.error(err);
+      const errMsg =
+        err instanceof Error && err.message ? err.message : 'Failed to save standing pass policy';
+      setStandingPassPolicyError(errMsg);
+      toast.error(errMsg);
+    } finally {
+      setSavingStandingPassPolicy(false);
       settingsMutationInFlightRef.current = false;
     }
   }
@@ -1087,6 +1287,245 @@ export function AdminSettings() {
                   onChange={(e) => setSettings((s) => ({ ...s, defaultExpectedGate: e.target.value }))}
                 />
               </FormField>
+            </div>
+          </Card>
+
+          {/* Standing / Frequent Visitor Pass Policy */}
+          <Card className="p-6 space-y-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between border-b border-[var(--color-border)] pb-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-[#7A0A0A]/10 text-[#7A0A0A] shrink-0">
+                  <BadgeCheck className="h-6 w-6" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-bold text-[var(--color-text-primary)]">
+                      Standing / Frequent Visitor Pass Policy
+                    </h2>
+                    <span
+                      className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-bold ${
+                        standingPassPolicy.standingPassesEnabled
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      {standingPassPolicy.standingPassesEnabled ? 'Enabled' : 'Disabled'}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--color-text-secondary)]">
+                    Configure institutional defaults and limits for reusable standing E-GatePasses issued to regular campus visitors. Managed by Super Admin.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {standingPassPolicyError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-light)] px-4 py-3 text-xs text-[var(--color-danger-dark)]"
+              >
+                <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0 text-[var(--color-danger)]" />
+                <span className="font-medium">{standingPassPolicyError}</span>
+              </div>
+            )}
+
+            {/* Master Toggle */}
+            <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4">
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  id="standing-passes-enabled"
+                  type="checkbox"
+                  checked={standingPassPolicy.standingPassesEnabled}
+                  disabled={!canManageSecuritySettings || settingsBusy}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setStandingPassPolicy((prev) => ({
+                      ...prev,
+                      standingPassesEnabled: enabled,
+                    }));
+                    setStandingPassPolicyError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 rounded border-[var(--color-border)] text-[#7A0A0A] focus:ring-[#7A0A0A]"
+                />
+                <div className="space-y-1">
+                  <span className="block text-sm font-bold text-[var(--color-text-primary)]">
+                    Enable Standing / Frequent Visitor Passes
+                  </span>
+                  <span className="block text-xs text-[var(--color-text-secondary)] leading-relaxed">
+                    Allow authorized staff to issue long-lived or non-expiring reusable QR passes. Turning this off blocks new issuance and gate scans of standing passes.
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <div className="grid gap-5 sm:grid-cols-2">
+              {/* Default Validity Preset */}
+              <div className="space-y-3">
+                <FormField
+                  label="Default Validity Preset"
+                  id="standing-pass-validity-preset"
+                  hint="Applied automatically when issuing a standing pass without an explicit custom expiry."
+                >
+                  <Select
+                    id="standing-pass-validity-preset"
+                    aria-label="Default Validity Preset"
+                    value={standingPassValidityPreset}
+                    disabled={!canManageSecuritySettings || settingsBusy}
+                    onChange={(e) => {
+                      const nextMode = e.target.value;
+                      setStandingPassValidityPreset(nextMode);
+                      setStandingPassPolicyError(null);
+                      if (nextMode === 'never') {
+                        setStandingPassPolicy((prev) => ({
+                          ...prev,
+                          standingPassDefaultValidityDays: null,
+                        }));
+                      } else if (nextMode === 'custom') {
+                        const fallbackDays =
+                          standingPassPolicy.standingPassDefaultValidityDays ??
+                          (Number(standingPassCustomDays) >= 1 && Number(standingPassCustomDays) <= 3650
+                            ? Number(standingPassCustomDays)
+                            : 90);
+                        setStandingPassCustomDays(String(fallbackDays));
+                        setStandingPassPolicy((prev) => ({
+                          ...prev,
+                          standingPassDefaultValidityDays: fallbackDays,
+                        }));
+                      } else {
+                        const parsed = Number(nextMode);
+                        setStandingPassPolicy((prev) => ({
+                          ...prev,
+                          standingPassDefaultValidityDays: parsed,
+                        }));
+                      }
+                    }}
+                  >
+                    {STANDING_PASS_VALIDITY_PRESETS.map((preset) => (
+                      <option
+                        key={preset.days === null ? 'never' : String(preset.days)}
+                        value={preset.days === null ? 'never' : String(preset.days)}
+                      >
+                        {preset.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom Days...</option>
+                  </Select>
+                </FormField>
+
+                {standingPassValidityPreset === 'custom' && (
+                  <FormField
+                    label="Custom Default Validity (Days)"
+                    id="standing-pass-custom-days"
+                    hint="Whole number between 1 and 3,650 days."
+                  >
+                    <Input
+                      id="standing-pass-custom-days"
+                      type="number"
+                      min={1}
+                      max={3650}
+                      value={standingPassCustomDays}
+                      disabled={!canManageSecuritySettings || settingsBusy}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setStandingPassCustomDays(raw);
+                        setStandingPassPolicyError(null);
+                        const trimmed = raw.trim();
+                        const num = Number(trimmed);
+                        if (/^\d+$/.test(trimmed) && Number.isInteger(num) && num >= 1 && num <= 3650) {
+                          setStandingPassPolicy((prev) => ({
+                            ...prev,
+                            standingPassDefaultValidityDays: num,
+                          }));
+                        }
+                      }}
+                      placeholder="e.g. 90"
+                    />
+                  </FormField>
+                )}
+              </div>
+
+              {/* Max Active Standing Passes per Returning Profile */}
+              <div>
+                <FormField
+                  label="Max Active Standing Passes per Returning Profile"
+                  id="standing-pass-max-active-per-profile"
+                  hint="Maximum active or suspended non-expired standing passes allowed per returning visitor profile (1 to 5)."
+                >
+                  <Select
+                    id="standing-pass-max-active-per-profile"
+                    aria-label="Max Active Standing Passes per Returning Profile"
+                    value={String(standingPassPolicy.standingPassMaxActivePerProfile)}
+                    disabled={!canManageSecuritySettings || settingsBusy}
+                    onChange={(e) => {
+                      const nextMax = Number(e.target.value);
+                      setStandingPassPolicy((prev) => ({
+                        ...prev,
+                        standingPassMaxActivePerProfile: nextMax,
+                      }));
+                      setStandingPassPolicyError(null);
+                    }}
+                  >
+                    {[1, 2, 3, 4, 5].map((count) => (
+                      <option key={count} value={String(count)}>
+                        {count} {count === 1 ? 'active pass' : 'active passes'}
+                      </option>
+                    ))}
+                  </Select>
+                </FormField>
+              </div>
+            </div>
+
+            {/* Enforce Campus Access Hours Toggle */}
+            <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4">
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  id="standing-pass-enforce-campus-hours"
+                  type="checkbox"
+                  checked={standingPassPolicy.standingPassEnforceCampusHours}
+                  disabled={!canManageSecuritySettings || settingsBusy}
+                  onChange={(e) => {
+                    const enforce = e.target.checked;
+                    setStandingPassPolicy((prev) => ({
+                      ...prev,
+                      standingPassEnforceCampusHours: enforce,
+                    }));
+                    setStandingPassPolicyError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 rounded border-[var(--color-border)] text-[#7A0A0A] focus:ring-[#7A0A0A]"
+                />
+                <div className="space-y-1">
+                  <span className="block text-sm font-bold text-[var(--color-text-primary)]">
+                    Enforce Campus Access Hours for Standing Passes
+                  </span>
+                  <span className="block text-xs text-[var(--color-text-secondary)] leading-relaxed">
+                    When enabled, standing pass entry scans outside Campus Access Hours ({settings.workingHours.start}–{settings.workingHours.end}) are denied unless the pass explicitly permits after-hours entry.
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between pt-2 border-t border-[var(--color-border)]">
+              <p className="text-xs text-[var(--color-text-muted)]">
+                {canManageSecuritySettings
+                  ? 'Changes to Standing / Frequent Visitor Pass policy take effect immediately upon saving.'
+                  : 'Controlled by Super Admin. View-only access for regular Admins.'}
+              </p>
+              {canManageSecuritySettings ? (
+                <Button
+                  type="button"
+                  onClick={handleSaveStandingPassPolicy}
+                  disabled={settingsBusy}
+                  loading={savingStandingPassPolicy}
+                  icon={<Save className="h-4 w-4" />}
+                >
+                  {savingStandingPassPolicy ? 'Saving Policy...' : 'Save Policy'}
+                </Button>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-canvas)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-muted)]">
+                  <Lock className="h-3.5 w-3.5" />
+                  Super Admin Required
+                </span>
+              )}
             </div>
           </Card>
 

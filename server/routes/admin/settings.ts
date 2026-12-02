@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { HttpError, requireStaffActor } from '../../actors.js';
 import { jsonResponse, readBearerToken } from '../../http.js';
 import { getServerSupabaseClients } from '../../supabase.js';
 import { purgeAndVerifyStorageBuckets, StorageTimeoutError } from '../../lib/storagePurgeService.js';
+import { standingPassPolicySchema } from '../../../src/lib/standingPass.js';
 
 async function recordResetStep(admin: any, args: Record<string, any>): Promise<void> {
   const { error } = await admin.schema('api').rpc('record_system_reset_step', args);
@@ -346,6 +348,67 @@ async function handleRequest(request: Request): Promise<Response> {
         });
       }
 
+      if (body?.action === 'save_standing_pass_settings') {
+        const { action: _action, ...policyInput } = (body ?? {}) as Record<string, unknown>;
+        const parsed = standingPassPolicySchema.safeParse(policyInput);
+        if (!parsed.success) {
+          return jsonResponse(400, {
+            error: 'invalid_standing_pass_settings',
+            message: 'Invalid standing pass policy settings.',
+            details: parsed.error.issues,
+          });
+        }
+
+        const {
+          standingPassesEnabled,
+          standingPassDefaultValidityDays,
+          standingPassEnforceCampusHours,
+          standingPassMaxActivePerProfile,
+        } = parsed.data;
+
+        const { data: rpcData, error: rpcError } = await admin
+          .schema('api')
+          .rpc('save_standing_pass_settings', {
+            requested_actor_id: actor.id,
+            requested_enabled: standingPassesEnabled,
+            requested_default_validity_days: standingPassDefaultValidityDays,
+            requested_clear_default_validity: standingPassDefaultValidityDays === null,
+            requested_enforce_campus_hours: standingPassEnforceCampusHours,
+            requested_max_active_per_profile: standingPassMaxActivePerProfile,
+            requested_request_id: randomUUID(),
+          });
+
+        if (rpcError) {
+          const code = (rpcError as { code?: string }).code;
+          if (code === '42501') {
+            return jsonResponse(403, { error: 'forbidden', message: rpcError.message || 'Forbidden.' });
+          }
+          if (code === '22023') {
+            return jsonResponse(400, { error: 'invalid_standing_pass_settings', message: rpcError.message });
+          }
+          console.error('save_standing_pass_settings RPC failed:', rpcError);
+          return jsonResponse(500, {
+            error: 'standing_pass_settings_save_failed',
+            message: rpcError.message || 'Failed to save standing pass policy settings.',
+          });
+        }
+
+        const resolvedPolicy =
+          rpcData && typeof rpcData === 'object'
+            ? (rpcData as Record<string, unknown>)
+            : {
+                standingPassesEnabled,
+                standingPassDefaultValidityDays,
+                standingPassEnforceCampusHours,
+                standingPassMaxActivePerProfile,
+              };
+
+        return jsonResponse(200, {
+          success: true,
+          ...resolvedPolicy,
+        });
+      }
+
       return jsonResponse(400, { error: 'unsupported_action' });
     }
 
@@ -390,6 +453,10 @@ async function handleRequest(request: Request): Promise<Response> {
         sms_overdue_warning_template,
         sms_overdue_warning_enabled,
         sms_daily_cap,
+        standing_passes_enabled,
+        standing_pass_default_validity_days,
+        standing_pass_enforce_campus_hours,
+        standing_pass_max_active_per_profile,
         updated_at
       `)
       .eq('singleton', true)
@@ -469,6 +536,10 @@ async function handleRequest(request: Request): Promise<Response> {
       smsOverdueWarningEnabled: Boolean((data as any).sms_overdue_warning_enabled),
       smsDailyCap: (data as any).sms_daily_cap ?? 500,
       smsGatewayConfigured: Boolean(process.env.SMS_GATEWAY_USERNAME?.trim() && process.env.SMS_GATEWAY_PASSWORD?.trim()),
+      standingPassesEnabled: (data as any).standing_passes_enabled ?? true,
+      standingPassDefaultValidityDays: (data as any).standing_pass_default_validity_days ?? null,
+      standingPassEnforceCampusHours: Boolean((data as any).standing_pass_enforce_campus_hours),
+      standingPassMaxActivePerProfile: (data as any).standing_pass_max_active_per_profile ?? 1,
       security: {
         turnstileSiteKeyConfigured,
         turnstileVerifierConfigured,
