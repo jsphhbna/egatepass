@@ -10,6 +10,7 @@ import {
   STANDING_PASS_VALIDITY_PRESETS,
   formatStandingPassStatusLabel,
   getStandingPassCategoryMeta,
+  getStandingPassDetailSchema,
   issueStandingPassSchema,
   standingPassPolicySchema,
   updateStandingPassStatusSchema,
@@ -170,7 +171,7 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
       }).success
     ).toBe(false);
 
-    // Issue schema
+    // Issue schema (requires face photo data URL or existing sourcePhotoEvidenceId)
     const validIssue = issueStandingPassSchema.safeParse({
       fullName: 'Maria Santos',
       contactNumber: '+639171234567',
@@ -180,6 +181,7 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
       validityDays: null,
       allowAfterHours: false,
       allowedGate: 'Main Gate',
+      photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/',
       vehicle: {
         vehicleType: 'car',
         plateNumber: 'ABC 1234',
@@ -188,6 +190,20 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
       },
     });
     expect(validIssue.success).toBe(true);
+
+    // Reject missing photo when neither photoDataUrl nor sourcePhotoEvidenceId is provided
+    expect(
+      issueStandingPassSchema.safeParse({
+        fullName: 'Maria Santos',
+        contactNumber: '+639171234567',
+        category: 'frequent_visitor',
+        purpose: 'Frequent Campus Visit',
+      }).success
+    ).toBe(false);
+
+    // Detail lookup schema
+    expect(getStandingPassDetailSchema.safeParse({ standingPassId: randomUUID() }).success).toBe(true);
+    expect(getStandingPassDetailSchema.safeParse({ standingPassId: 'invalid' }).success).toBe(false);
 
     // Invalid email / short name / extra keys rejected
     expect(
@@ -290,20 +306,30 @@ describe('Standing / Frequent Visitor Passes — Static & Contract Checks', () =
     // Records route delegates standing pass logic to server/lib/standingPass.ts and enforces superadmin-only access
     expect(recordsRoute).toContain("['standard', 'offline', 'all', 'accountability', 'standing']");
     expect(recordsRoute).toContain("actor.role !== 'superadmin'");
+    expect(recordsRoute).toContain("action === 'get_standing_pass_detail'");
     expect(recordsRoute).toContain("action === 'issue_standing_pass'");
     expect(recordsRoute).toContain("action === 'update_standing_pass_status'");
+    expect(recordsRoute).toContain('getStandingPassDetail');
     expect(recordsRoute).toContain('listStandingVisitorPasses');
     expect(recordsRoute).toContain('issueStandingVisitorPass');
     expect(recordsRoute).toContain('updateStandingVisitorPassStatus');
 
-    // Standing pass server lib: HMAC + SHA-256 digest only, no token_digest selected
+    // Standing pass server lib: HMAC + SHA-256 digest only, no token_digest or token_nonce in list select
     expect(standingLib).toContain("rpc('issue_standing_visitor_pass'");
     expect(standingLib).toContain("rpc('update_standing_visitor_pass_status'");
     expect(standingLib).toContain("createHmac('sha256', secret)");
     expect(standingLib).toContain("createHash('sha256').update(qrToken).digest('hex')");
     const selectCols = standingLib.match(/STANDING_PASS_SELECT_COLUMNS = `([\s\S]*?)`;/)?.[1] ?? '';
     expect(selectCols).toContain('public_reference');
+    expect(selectCols).toContain('photo_object_path');
     expect(selectCols).not.toContain('token_digest');
+    expect(selectCols).not.toContain('token_nonce');
+
+    const evidenceRoute = readFileSync('server/routes/gate/evidence.ts', 'utf8');
+    expect(evidenceRoute).toContain(".from('standing_visitor_passes')");
+    expect(guardFeedRoute).toContain(".from('standing_visitor_passes')");
+    expect(standingPanelUi).toContain('openViewPassModal');
+    expect(standingPanelUi).toContain('Stepper');
 
     // Retention maintenance exemptions
     expect(retentionRoute).toContain(".from('standing_visitor_passes')");
@@ -798,5 +824,58 @@ describe('Standing / Frequent Visitor Passes — PGlite Database & RPC Integrati
     expect(afterHoursOverrideScan.rows[0].ok).toBe(true);
     expect(afterHoursOverrideScan.rows[0].result_status).toBe('inside');
     expect(afterHoursOverrideScan.rows[0].code).toBe('standing_entry');
+  }, 60000);
+
+  it('persists deterministic token_nonce and required portrait photo metadata on standing passes', async () => {
+    const migration3 = readFileSync(
+      join(MIGRATIONS_DIR, '20261202000300_standing_pass_photo_and_qr_view.sql'),
+      'utf8',
+    );
+    expect(migration3).not.toMatch(/qr_token|raw_token/i);
+
+    const db = new PGlite();
+    await applyAllMigrations(db);
+    const { superadminId } = await seedActors(db);
+
+    const nonce = randomUUID();
+    const token = createHmac('sha256', 'test-secret-at-least-32-chars-long').update(`standing:${nonce}`).digest('base64url');
+    const digest = sha256Hex(token);
+    const fakePhotoSha = sha256Hex('portrait-bytes');
+
+    const issued = await db.query<{ standing_pass_id: string }>(
+      `select * from api.issue_standing_visitor_pass(
+        requested_actor_id => $1::uuid,
+        requested_token_digest => $2::text,
+        requested_full_name => 'Lucia Ramos',
+        requested_contact_number => '+639175551234',
+        requested_token_nonce => $3::text,
+        requested_photo_bucket_id => 'visitor-photos',
+        requested_photo_object_path => $4::text,
+        requested_photo_content_type => 'image/jpeg',
+        requested_photo_byte_size => 4096,
+        requested_photo_sha256_hex => $5::text
+      );`,
+      [superadminId, digest, nonce, `standing/${randomUUID()}/portrait.jpg`, fakePhotoSha],
+    );
+
+    const rowCheck = await db.query<{
+      token_nonce: string | null;
+      photo_bucket_id: string | null;
+      photo_object_path: string | null;
+      photo_content_type: string | null;
+      photo_byte_size: number | null;
+      photo_sha256_hex: string | null;
+    }>(
+      `select token_nonce, photo_bucket_id, photo_object_path, photo_content_type, photo_byte_size, photo_sha256_hex
+       from public.standing_visitor_passes where id = $1::uuid;`,
+      [issued.rows[0].standing_pass_id],
+    );
+
+    expect(rowCheck.rows[0].token_nonce).toBe(nonce);
+    expect(rowCheck.rows[0].photo_bucket_id).toBe('visitor-photos');
+    expect(rowCheck.rows[0].photo_object_path).toMatch(/^standing\/.+\/portrait\.jpg$/);
+    expect(rowCheck.rows[0].photo_content_type).toBe('image/jpeg');
+    expect(rowCheck.rows[0].photo_byte_size).toBe(4096);
+    expect(rowCheck.rows[0].photo_sha256_hex).toBe(fakePhotoSha);
   }, 60000);
 });

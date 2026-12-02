@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Award,
+  Camera,
   Car,
   CheckCircle2,
   Download,
+  Eye,
   KeyRound,
   MapPin,
   PauseCircle,
@@ -14,11 +18,14 @@ import {
   Printer,
   QrCode,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
+  Upload,
+  User,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { AuthenticatedImage } from '@/components/AuthenticatedImage';
+import { CameraControls } from '@/components/CameraControls';
 import {
   Button,
   Card,
@@ -30,8 +37,10 @@ import {
   Modal,
   Select,
   StatusBadge,
+  Stepper,
   TableSkeletonRows,
 } from '@/components/ui';
+import { useWebcam } from '@/hooks/useWebcam';
 import { generateBrandedQrDataUrl } from '@/lib/brandedQr';
 import { formatManilaDate, formatManilaDateTime } from '@/lib/manilaTime';
 import {
@@ -44,12 +53,14 @@ import { getAccessToken } from '@/services/auth';
 import type {
   IssueStandingPassResponse,
   StandingPassCategory,
+  StandingPassDetailResponse,
   StandingPassStatus,
   StandingVisitorPass,
 } from '@/types/standingPass';
 
 export interface StandingPassPrefill {
   returningProfileId?: string | null;
+  sourcePhotoEvidenceId?: string | null;
   fullName?: string;
   contactNumber?: string | null;
   email?: string | null;
@@ -67,6 +78,8 @@ type VehicleType = 'car' | 'motorcycle' | 'van' | 'suv' | 'truck' | 'bicycle' | 
 
 interface IssueFormState {
   returningProfileId: string | null;
+  sourcePhotoEvidenceId: string | null;
+  photoDataUrl: string | null;
   fullName: string;
   contactNumber: string;
   email: string;
@@ -88,6 +101,8 @@ interface IssueFormState {
 
 const INITIAL_FORM_STATE: IssueFormState = {
   returningProfileId: null,
+  sourcePhotoEvidenceId: null,
+  photoDataUrl: null,
   fullName: '',
   contactNumber: '',
   email: '',
@@ -106,6 +121,45 @@ const INITIAL_FORM_STATE: IssueFormState = {
   vehicleMakeModel: '',
   notes: '',
 };
+
+const WIZARD_STEPS = [
+  { id: 'identity', title: 'Identity' },
+  { id: 'address-photo', title: 'Address & Photo' },
+  { id: 'pass-access', title: 'Pass & Access' },
+  { id: 'vehicle-review', title: 'Review & Issue' },
+];
+
+async function blobToCompressedJpegDataUrl(blob: Blob, maxDimension = 1280): Promise<string> {
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode selected image.'));
+      el.src = objectUrl;
+    });
+    let width = img.naturalWidth || img.width;
+    let height = img.naturalHeight || img.height;
+    if (width > maxDimension || height > maxDimension) {
+      if (width >= height) {
+        height = Math.max(1, Math.round((height * maxDimension) / width));
+        width = maxDimension;
+      } else {
+        width = Math.max(1, Math.round((width * maxDimension) / height));
+        height = maxDimension;
+      }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas image processor unavailable.');
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', 0.88);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 const CATEGORY_BADGE_COLORS: Record<StandingPassCategory, string> = {
   parent_guardian: 'border-sky-200 bg-sky-50 text-sky-800',
@@ -250,13 +304,27 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
-  // Issue Modal state
+  // Issue Wizard Modal state
   const [showIssueModal, setShowIssueModal] = useState(false);
+  const [wizardStep, setWizardStep] = useState(0);
   const [form, setForm] = useState<IssueFormState>(INITIAL_FORM_STATE);
   const [issuing, setIssuing] = useState(false);
+  const [processingPhoto, setProcessingPhoto] = useState(false);
+  const photoFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // One-time QR Modal state
-  const [issuedResult, setIssuedResult] = useState<IssueStandingPassResponse | null>(null);
+  const webcam = useWebcam({
+    facingMode: 'user',
+    targetAspectRatio: 1,
+    allowCaptureMirroring: true,
+  });
+
+  // Unified Standing Pass View / QR Ready Modal state
+  const [passDetailModal, setPassDetailModal] = useState<{
+    pass: StandingVisitorPass;
+    qrToken: string | null;
+    isNewlyIssued: boolean;
+  } | null>(null);
+  const [loadingPassDetail, setLoadingPassDetail] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [renderingQr, setRenderingQr] = useState(false);
 
@@ -284,12 +352,21 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
     };
   }, []);
 
+  // Ensure camera turns off when leaving Step 2 or closing the Issue modal
+  useEffect(() => {
+    if (!showIssueModal || wizardStep !== 1) {
+      webcam.stop();
+    }
+  }, [showIssueModal, wizardStep, webcam.stop]);
+
   // Handle prefill from visitor records row ("Grant Standing Pass")
   useEffect(() => {
     if (!prefill) return;
     setForm({
       ...INITIAL_FORM_STATE,
       returningProfileId: prefill.returningProfileId ?? null,
+      sourcePhotoEvidenceId: prefill.sourcePhotoEvidenceId ?? null,
+      photoDataUrl: null,
       fullName: prefill.fullName ?? '',
       contactNumber: prefill.contactNumber ?? '',
       email: prefill.email ?? '',
@@ -297,6 +374,7 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
       gender: normalizeGender(prefill.gender),
       purpose: prefill.purpose?.trim() ? prefill.purpose.trim() : 'Frequent Campus Visit',
     });
+    setWizardStep(0);
     setShowIssueModal(true);
     onPrefillConsumed?.();
   }, [prefill, onPrefillConsumed]);
@@ -431,11 +509,152 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
 
   function openNewIssueModal() {
     setForm(INITIAL_FORM_STATE);
+    setWizardStep(0);
     setShowIssueModal(true);
+  }
+
+  function closeIssueModal() {
+    if (issuing) return;
+    webcam.stop();
+    setShowIssueModal(false);
+  }
+
+  async function openViewPassModal(pass: StandingVisitorPass) {
+    setPassDetailModal({ pass, qrToken: null, isNewlyIssued: false });
+    setQrDataUrl(null);
+    setLoadingPassDetail(true);
+    try {
+      const token = await getAccessToken();
+      const res = await fetch('/api/admin/records', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'get_standing_pass_detail',
+          standingPassId: pass.id,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (StandingPassDetailResponse & { error?: string; message?: string })
+        | null;
+      if (!res.ok || !data?.standingPass) {
+        throw new Error(data?.message || data?.error || 'Could not load standing pass details');
+      }
+      setPassDetailModal({
+        pass: data.standingPass,
+        qrToken: data.qrToken ?? null,
+        isNewlyIssued: false,
+      });
+      if (data.qrToken) {
+        void renderQrCode(data.qrToken);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to load standing pass details');
+    } finally {
+      setLoadingPassDetail(false);
+    }
+  }
+
+  async function handleCapturePhotoFromWebcam() {
+    const blob = webcam.capture();
+    if (!blob) {
+      toast.error('Camera frame is not ready yet. Please wait a moment and try again.');
+      return;
+    }
+    setProcessingPhoto(true);
+    try {
+      const dataUrl = await blobToCompressedJpegDataUrl(blob, 1280);
+      setForm((prev) => ({
+        ...prev,
+        photoDataUrl: dataUrl,
+        sourcePhotoEvidenceId: null,
+      }));
+      webcam.stop();
+      toast.success('Face photo captured.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to process captured photo.');
+    } finally {
+      setProcessingPhoto(false);
+    }
+  }
+
+  async function handlePhotoFileUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      toast.error('Please upload a JPEG, PNG, or WebP photo.');
+      return;
+    }
+    setProcessingPhoto(true);
+    try {
+      const dataUrl = await blobToCompressedJpegDataUrl(file, 1280);
+      setForm((prev) => ({
+        ...prev,
+        photoDataUrl: dataUrl,
+        sourcePhotoEvidenceId: null,
+      }));
+      webcam.stop();
+      toast.success('Face photo attached.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to process uploaded image.');
+    } finally {
+      setProcessingPhoto(false);
+    }
+  }
+
+  function validateWizardStep(stepIndex: number): boolean {
+    if (stepIndex === 0) {
+      if (form.fullName.trim().length < 2) {
+        toast.error('Full name must be at least 2 characters.');
+        return false;
+      }
+      if (form.contactNumber.trim().length < 7) {
+        toast.error('Contact number must be at least 7 characters.');
+        return false;
+      }
+      const email = form.email.trim();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        toast.error('Please enter a valid email address or leave it blank.');
+        return false;
+      }
+      return true;
+    }
+    if (stepIndex === 1) {
+      if (!form.photoDataUrl && !form.sourcePhotoEvidenceId) {
+        toast.error('Please capture or upload the visitor’s face photo before continuing.');
+        return false;
+      }
+      return true;
+    }
+    if (stepIndex === 2) {
+      if (form.purpose.trim().length < 2) {
+        toast.error('Visit purpose must be at least 2 characters.');
+        return false;
+      }
+      return true;
+    }
+    return true;
+  }
+
+  function handleWizardNext() {
+    if (!validateWizardStep(wizardStep)) return;
+    setWizardStep((prev) => Math.min(WIZARD_STEPS.length - 1, prev + 1));
   }
 
   async function handleIssueSubmit(e: FormEvent) {
     e.preventDefault();
+    if (wizardStep < WIZARD_STEPS.length - 1) {
+      handleWizardNext();
+      return;
+    }
+
+    if (!validateWizardStep(0) || !validateWizardStep(1) || !validateWizardStep(2)) {
+      return;
+    }
+
     const fullName = form.fullName.trim();
     const contactNumber = form.contactNumber.trim();
     const email = form.email.trim();
@@ -444,19 +663,6 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
     const purpose = form.purpose.trim();
     const allowedGate = form.allowedGate.trim();
     const notes = form.notes.trim();
-
-    if (fullName.length < 2) {
-      toast.error('Full name must be at least 2 characters.');
-      return;
-    }
-    if (contactNumber.length < 7) {
-      toast.error('Contact number must be at least 7 characters.');
-      return;
-    }
-    if (purpose.length < 2) {
-      toast.error('Purpose must be at least 2 characters.');
-      return;
-    }
 
     let vehiclePayload: {
       vehicleType: VehicleType;
@@ -499,6 +705,8 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
         body: JSON.stringify({
           action: 'issue_standing_pass',
           returningProfileId: form.returningProfileId || null,
+          photoDataUrl: form.photoDataUrl || null,
+          sourcePhotoEvidenceId: form.photoDataUrl ? null : (form.sourcePhotoEvidenceId || null),
           fullName,
           contactNumber,
           email: email || null,
@@ -529,9 +737,15 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
         throw new Error(errMsg);
       }
 
+      webcam.stop();
       setShowIssueModal(false);
+      setWizardStep(0);
       setForm(INITIAL_FORM_STATE);
-      setIssuedResult({ standingPass: data.standingPass, qrToken: data.qrToken });
+      setPassDetailModal({
+        pass: data.standingPass,
+        qrToken: data.qrToken,
+        isNewlyIssued: true,
+      });
       toast.success(`Standing pass issued for ${data.standingPass.fullName}.`);
       void renderQrCode(data.qrToken);
       void loadStandingPasses();
@@ -573,6 +787,21 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
       toast.success(
         `Standing pass for ${statusTarget.pass.fullName} marked as ${formatStandingPassStatusLabel(statusTarget.nextStatus)}.`,
       );
+      const updatedReason = statusReason.trim() || null;
+      if (passDetailModal && passDetailModal.pass.id === statusTarget.pass.id) {
+        setPassDetailModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                pass: {
+                  ...prev.pass,
+                  status: statusTarget.nextStatus,
+                  revokeReason: updatedReason,
+                },
+              }
+            : prev,
+        );
+      }
       setStatusTarget(null);
       setStatusReason('');
       await loadStandingPasses();
@@ -584,20 +813,21 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
   }
 
   async function handleDownloadPassPng() {
-    if (!issuedResult || !qrDataUrl) {
+    if (!passDetailModal || !qrDataUrl) {
       toast.error('QR image is not ready yet.');
       return;
     }
+    const { pass: standingPass } = passDetailModal;
     try {
-      const cardDataUrl = await renderStandingPassCardPng(issuedResult.standingPass, qrDataUrl);
+      const cardDataUrl = await renderStandingPassCardPng(standingPass, qrDataUrl);
       const link = document.createElement('a');
-      link.download = `standing-pass-${issuedResult.standingPass.publicReference.slice(0, 8)}.png`;
+      link.download = `standing-pass-${standingPass.publicReference.slice(0, 8)}.png`;
       link.href = cardDataUrl;
       link.click();
       toast.success('Standing pass PNG downloaded.');
     } catch {
       const link = document.createElement('a');
-      link.download = `standing-pass-qr-${issuedResult.standingPass.publicReference.slice(0, 8)}.png`;
+      link.download = `standing-pass-qr-${standingPass.publicReference.slice(0, 8)}.png`;
       link.href = qrDataUrl;
       link.click();
       toast.info('QR code PNG downloaded.');
@@ -605,11 +835,11 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
   }
 
   function handlePrintPass() {
-    if (!issuedResult || !qrDataUrl) {
+    if (!passDetailModal || !qrDataUrl) {
       toast.error('QR image is not ready yet.');
       return;
     }
-    const { standingPass } = issuedResult;
+    const { pass: standingPass } = passDetailModal;
     const catMeta = getStandingPassCategoryMeta(standingPass.category);
     const validityText = standingPass.validUntil
       ? `Valid until ${formatManilaDate(standingPass.validUntil)}`
@@ -906,61 +1136,71 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
                   </DataTableCell>
 
                   <DataTableCell className="text-right">
-                    {pass.status === 'active' ? (
-                      <div className="flex items-center justify-end gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          icon={<PauseCircle className="h-3.5 w-3.5" />}
-                          onClick={() => {
-                            setStatusReason('');
-                            setStatusTarget({ pass, nextStatus: 'suspended' });
-                          }}
-                        >
-                          Suspend
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive-outline"
-                          icon={<XCircle className="h-3.5 w-3.5" />}
-                          onClick={() => {
-                            setStatusReason('');
-                            setStatusTarget({ pass, nextStatus: 'revoked' });
-                          }}
-                        >
-                          Revoke
-                        </Button>
-                      </div>
-                    ) : pass.status === 'suspended' ? (
-                      <div className="flex items-center justify-end gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="success"
-                          icon={<PlayCircle className="h-3.5 w-3.5" />}
-                          onClick={() => {
-                            setStatusReason('');
-                            setStatusTarget({ pass, nextStatus: 'active' });
-                          }}
-                        >
-                          Reactivate
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive-outline"
-                          icon={<XCircle className="h-3.5 w-3.5" />}
-                          onClick={() => {
-                            setStatusReason('');
-                            setStatusTarget({ pass, nextStatus: 'revoked' });
-                          }}
-                        >
-                          Revoke
-                        </Button>
-                      </div>
-                    ) : (
-                      <span className="text-xs font-medium text-[var(--color-text-muted)]">
-                        Revoked{pass.revokedAt ? ` · ${formatManilaDate(pass.revokedAt)}` : ''}
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<Eye className="h-3.5 w-3.5" />}
+                        onClick={() => void openViewPassModal(pass)}
+                      >
+                        View
+                      </Button>
+                      {pass.status === 'active' ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={<PauseCircle className="h-3.5 w-3.5" />}
+                            onClick={() => {
+                              setStatusReason('');
+                              setStatusTarget({ pass, nextStatus: 'suspended' });
+                            }}
+                          >
+                            Suspend
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="destructive-outline"
+                            icon={<XCircle className="h-3.5 w-3.5" />}
+                            onClick={() => {
+                              setStatusReason('');
+                              setStatusTarget({ pass, nextStatus: 'revoked' });
+                            }}
+                          >
+                            Revoke
+                          </Button>
+                        </>
+                      ) : pass.status === 'suspended' ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="success"
+                            icon={<PlayCircle className="h-3.5 w-3.5" />}
+                            onClick={() => {
+                              setStatusReason('');
+                              setStatusTarget({ pass, nextStatus: 'active' });
+                            }}
+                          >
+                            Reactivate
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="destructive-outline"
+                            icon={<XCircle className="h-3.5 w-3.5" />}
+                            onClick={() => {
+                              setStatusReason('');
+                              setStatusTarget({ pass, nextStatus: 'revoked' });
+                            }}
+                          >
+                            Revoke
+                          </Button>
+                        </>
+                      ) : (
+                        <span className="text-xs font-medium text-[var(--color-text-muted)]">
+                          Revoked{pass.revokedAt ? ` · ${formatManilaDate(pass.revokedAt)}` : ''}
+                        </span>
+                      )}
+                    </div>
                   </DataTableCell>
                 </DataTableRow>
               );
@@ -983,18 +1223,20 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
         </div>
       )}
 
-      {/* Issue Standing Pass Modal */}
+      {/* Issue Standing Pass Wizard Modal */}
       <Modal
         isOpen={showIssueModal}
-        onClose={() => {
-          if (!issuing) setShowIssueModal(false);
-        }}
+        onClose={closeIssueModal}
         title="Issue Standing / Frequent Visitor Pass"
-        description="Create a reusable QR pass for an authorized frequent campus visitor"
+        description="Complete each step to enroll a frequent visitor with a required face photo and reusable QR pass"
         size="lg"
         preventClose={issuing}
       >
-        <form onSubmit={handleIssueSubmit} className="space-y-4">
+        <form onSubmit={handleIssueSubmit} className="space-y-5">
+          <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] px-4 py-3">
+            <Stepper steps={WIZARD_STEPS} currentStepIndex={wizardStep} />
+          </div>
+
           {form.returningProfileId && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
               <div className="flex items-center gap-2">
@@ -1013,376 +1255,798 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="sp-full-name" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Full Name *
-              </label>
-              <Input
-                id="sp-full-name"
-                type="text"
-                required
-                minLength={2}
-                maxLength={160}
-                value={form.fullName}
-                onChange={(e) => setForm((prev) => ({ ...prev, fullName: e.target.value }))}
-                placeholder="e.g. Maria Clara Santos"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="sp-contact" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Contact Number *
-              </label>
-              <Input
-                id="sp-contact"
-                type="text"
-                required
-                minLength={7}
-                maxLength={32}
-                value={form.contactNumber}
-                onChange={(e) => setForm((prev) => ({ ...prev, contactNumber: e.target.value }))}
-                placeholder="e.g. 09171234567"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="sp-email" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Email (Optional)
-              </label>
-              <Input
-                id="sp-email"
-                type="email"
-                maxLength={320}
-                value={form.email}
-                onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))}
-                placeholder="visitor@example.com"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="sp-gender" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Sex (Optional)
-              </label>
-              <Select
-                id="sp-gender"
-                value={form.gender}
-                onChange={(e) => setForm((prev) => ({ ...prev, gender: e.target.value as '' | 'Male' | 'Female' }))}
-              >
-                <option value="">Not specified</option>
-                <option value="Male">Male</option>
-                <option value="Female">Female</option>
-              </Select>
-            </div>
-
-            <div className="sm:col-span-2">
-              <label htmlFor="sp-address" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Home / Company Address (Optional)
-              </label>
-              <Input
-                id="sp-address"
-                type="text"
-                maxLength={300}
-                value={form.homeAddress}
-                onChange={(e) => setForm((prev) => ({ ...prev, homeAddress: e.target.value }))}
-                placeholder="Street, Barangay, City"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="sp-category" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Visitor Category *
-              </label>
-              <Select
-                id="sp-category"
-                value={form.category}
-                onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value as StandingPassCategory }))}
-              >
-                {STANDING_PASS_CATEGORIES.map((cat) => (
-                  <option key={cat.value} value={cat.value}>
-                    {cat.label}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
-            <div>
-              <label htmlFor="sp-label" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Custom Label / Role (Optional)
-              </label>
-              <Input
-                id="sp-label"
-                type="text"
-                maxLength={120}
-                value={form.label}
-                onChange={(e) => setForm((prev) => ({ ...prev, label: e.target.value }))}
-                placeholder="e.g. PTA President, Water Delivery"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label htmlFor="sp-purpose" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Default Visit Purpose *
-              </label>
-              <Input
-                id="sp-purpose"
-                type="text"
-                required
-                minLength={2}
-                maxLength={300}
-                value={form.purpose}
-                onChange={(e) => setForm((prev) => ({ ...prev, purpose: e.target.value }))}
-                placeholder="Frequent Campus Visit"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="sp-validity" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Validity Period
-              </label>
-              <Select
-                id="sp-validity"
-                value={form.validityPreset}
-                onChange={(e) => setForm((prev) => ({ ...prev, validityPreset: e.target.value }))}
-              >
-                {STANDING_PASS_VALIDITY_PRESETS.map((preset) => {
-                  const val = getValidityPresetValue(preset.days);
-                  return (
-                    <option key={val} value={val}>
-                      {preset.label}
-                    </option>
-                  );
-                })}
-              </Select>
-            </div>
-
-            <div>
-              <label htmlFor="sp-gate" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-                Allowed Gate (Optional)
-              </label>
-              <Input
-                id="sp-gate"
-                type="text"
-                maxLength={80}
-                value={form.allowedGate}
-                onChange={(e) => setForm((prev) => ({ ...prev, allowedGate: e.target.value }))}
-                placeholder="Leave blank for any gate"
-              />
-            </div>
-          </div>
-
-          <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-canvas)] px-3 py-2.5 text-sm">
-            <input
-              type="checkbox"
-              checked={form.allowAfterHours}
-              onChange={(e) => setForm((prev) => ({ ...prev, allowAfterHours: e.target.checked }))}
-              className="h-4 w-4 rounded border-[var(--color-border-strong)] text-[var(--color-brand)] focus:ring-[var(--color-brand)]"
-            />
-            <span className="font-medium text-[var(--color-text-primary)]">
-              Allow entry/exit outside normal campus operating hours
-            </span>
-          </label>
-
-          {/* Optional Vehicle Section */}
-          <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 space-y-3">
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-[var(--color-text-primary)]">
-              <input
-                type="checkbox"
-                checked={form.includeVehicle}
-                onChange={(e) => setForm((prev) => ({ ...prev, includeVehicle: e.target.checked }))}
-                className="h-4 w-4 rounded border-[var(--color-border-strong)] text-[var(--color-brand)] focus:ring-[var(--color-brand)]"
-              />
-              <Car className="h-4 w-4 text-[var(--color-brand)]" />
-              <span>Attach Authorized Vehicle Information</span>
-            </label>
-
-            {form.includeVehicle && (
-              <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+          {/* Step 1: Identity */}
+          {wizardStep === 0 && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--color-text-primary)]">
+                  Step 1: Visitor Identity
+                </h3>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                  Start with the visitor&apos;s legal name, sex, and primary contact information.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="sp-vehicle-type" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
-                    Vehicle Type *
+                  <label htmlFor="sp-full-name" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Full Name *
+                  </label>
+                  <Input
+                    id="sp-full-name"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={160}
+                    value={form.fullName}
+                    onChange={(e) => setForm((prev) => ({ ...prev, fullName: e.target.value }))}
+                    placeholder="e.g. Maria Clara Santos"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="sp-gender" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Sex / Gender (Optional)
                   </label>
                   <Select
-                    id="sp-vehicle-type"
-                    value={form.vehicleType}
-                    onChange={(e) => setForm((prev) => ({ ...prev, vehicleType: e.target.value as VehicleType }))}
+                    id="sp-gender"
+                    value={form.gender}
+                    onChange={(e) => setForm((prev) => ({ ...prev, gender: e.target.value as '' | 'Male' | 'Female' }))}
                   >
-                    <option value="car">Car / Sedan</option>
-                    <option value="suv">SUV</option>
-                    <option value="van">Van</option>
-                    <option value="motorcycle">Motorcycle</option>
-                    <option value="truck">Delivery Truck</option>
-                    <option value="bicycle">Bicycle / E-Bike</option>
-                    <option value="other">Other</option>
+                    <option value="">Not specified</option>
+                    <option value="Male">Male</option>
+                    <option value="Female">Female</option>
                   </Select>
                 </div>
 
                 <div>
-                  <label htmlFor="sp-plate-number" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
-                    Plate Number *
+                  <label htmlFor="sp-contact" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Contact Number *
                   </label>
                   <Input
-                    id="sp-plate-number"
+                    id="sp-contact"
                     type="text"
-                    required={form.includeVehicle}
-                    minLength={3}
-                    maxLength={16}
-                    value={form.plateNumber}
-                    onChange={(e) => setForm((prev) => ({ ...prev, plateNumber: e.target.value }))}
-                    placeholder="e.g. ABC 1234"
+                    required
+                    minLength={7}
+                    maxLength={32}
+                    value={form.contactNumber}
+                    onChange={(e) => setForm((prev) => ({ ...prev, contactNumber: e.target.value }))}
+                    placeholder="e.g. 09171234567"
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="sp-vehicle-color" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
-                    Color (Optional)
+                  <label htmlFor="sp-email" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Email (Optional)
                   </label>
                   <Input
-                    id="sp-vehicle-color"
-                    type="text"
-                    maxLength={40}
-                    value={form.vehicleColor}
-                    onChange={(e) => setForm((prev) => ({ ...prev, vehicleColor: e.target.value }))}
-                    placeholder="e.g. Silver"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="sp-vehicle-model" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
-                    Make / Model (Optional)
-                  </label>
-                  <Input
-                    id="sp-vehicle-model"
-                    type="text"
-                    maxLength={100}
-                    value={form.vehicleMakeModel}
-                    onChange={(e) => setForm((prev) => ({ ...prev, vehicleMakeModel: e.target.value }))}
-                    placeholder="e.g. Toyota Innova"
+                    id="sp-email"
+                    type="email"
+                    maxLength={320}
+                    value={form.email}
+                    onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))}
+                    placeholder="visitor@example.com"
                   />
                 </div>
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
-          <div>
-            <label htmlFor="sp-notes" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
-              Internal Admin Notes (Optional)
-            </label>
-            <textarea
-              id="sp-notes"
-              rows={2}
-              maxLength={500}
-              value={form.notes}
-              onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
-              className="w-full rounded-lg border border-[var(--color-border-strong)] p-2.5 text-sm"
-              placeholder="Optional endorsement reference or authorization notes..."
-            />
-          </div>
+          {/* Step 2: Address & Required Face Photo */}
+          {wizardStep === 1 && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--color-text-primary)]">
+                  Step 2: Address &amp; Face Portrait
+                </h3>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                  Add their address and capture or upload a clear face photo so gate guards can visually verify them on scan.
+                </p>
+              </div>
 
-          <div className="flex justify-end gap-2 border-t border-[var(--color-border)] pt-3">
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={issuing}
-              onClick={() => setShowIssueModal(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              loading={issuing}
-              icon={<KeyRound className="h-4 w-4" />}
-            >
-              Issue Standing Pass & Generate QR
-            </Button>
+              <div>
+                <label htmlFor="sp-address" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                  Home / Company Address (Optional)
+                </label>
+                <Input
+                  id="sp-address"
+                  type="text"
+                  maxLength={300}
+                  value={form.homeAddress}
+                  onChange={(e) => setForm((prev) => ({ ...prev, homeAddress: e.target.value }))}
+                  placeholder="Street, Barangay, City"
+                />
+              </div>
+
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="block text-xs font-bold uppercase tracking-wide text-[var(--color-text-primary)]">
+                      Visitor Face Portrait Photo *
+                    </span>
+                    <span className="text-xs text-[var(--color-text-muted)]">
+                      Required — shown at the Guard Station whenever this standing pass is scanned.
+                    </span>
+                  </div>
+                  {(form.photoDataUrl || form.sourcePhotoEvidenceId) && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Photo Ready
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  ref={photoFileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => void handlePhotoFileUpload(e)}
+                  className="hidden"
+                />
+
+                {form.photoDataUrl ? (
+                  <div className="flex flex-col items-center gap-3 rounded-xl border border-[var(--color-border)] bg-white p-4 sm:flex-row">
+                    <img
+                      src={form.photoDataUrl}
+                      alt="Captured visitor portrait preview"
+                      className="h-36 w-36 rounded-xl border border-[var(--color-border)] object-cover"
+                    />
+                    <div className="flex-1 space-y-2 text-center sm:text-left">
+                      <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+                        New portrait photo attached
+                      </p>
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        Guards will see this face portrait on live entry and exit station scans.
+                      </p>
+                      <div className="flex flex-wrap justify-center gap-2 sm:justify-start">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          icon={<Camera className="h-3.5 w-3.5" />}
+                          onClick={() => {
+                            setForm((prev) => ({ ...prev, photoDataUrl: null }));
+                            void webcam.start();
+                          }}
+                        >
+                          Retake with Camera
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          icon={<Upload className="h-3.5 w-3.5" />}
+                          onClick={() => photoFileInputRef.current?.click()}
+                        >
+                          Choose Another File
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ) : form.sourcePhotoEvidenceId ? (
+                  <div className="flex flex-col items-center gap-3 rounded-xl border border-[var(--color-border)] bg-white p-4 sm:flex-row">
+                    <AuthenticatedImage
+                      publicId={form.sourcePhotoEvidenceId}
+                      alt="Existing visitor portrait"
+                      fallbackText="Photo unavailable"
+                      className="h-36 w-36 rounded-xl border border-[var(--color-border)] bg-[var(--color-overlay)] object-cover"
+                    />
+                    <div className="flex-1 space-y-2 text-center sm:text-left">
+                      <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+                        Using existing visitor portrait
+                      </p>
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        Copied from this visitor&apos;s verified pass record, or you can replace it with a fresh photo.
+                      </p>
+                      <div className="flex flex-wrap justify-center gap-2 sm:justify-start">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          icon={<Camera className="h-3.5 w-3.5" />}
+                          onClick={() => {
+                            setForm((prev) => ({ ...prev, sourcePhotoEvidenceId: null }));
+                            void webcam.start();
+                          }}
+                        >
+                          Take New Photo
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          icon={<Upload className="h-3.5 w-3.5" />}
+                          onClick={() => photoFileInputRef.current?.click()}
+                        >
+                          Upload Replacement
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ) : webcam.isActive ? (
+                  <div className="space-y-3">
+                    <div className="relative mx-auto aspect-square w-full max-w-xs overflow-hidden rounded-xl border border-[var(--color-border-strong)] bg-black">
+                      <video
+                        ref={webcam.videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className={`h-full w-full object-cover ${webcam.mirrorPreview ? '-scale-x-100' : ''}`}
+                      />
+                      <CameraControls
+                        activeFacingMode={webcam.activeFacingMode}
+                        mirrorPreview={webcam.mirrorPreview}
+                        canSwitchCamera={webcam.canSwitchCamera}
+                        onSwitchCamera={() => void webcam.switchCamera()}
+                        onToggleMirror={webcam.toggleMirrorPreview}
+                        onRefocus={() => void webcam.refocus()}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button
+                        type="button"
+                        variant="primary"
+                        loading={processingPhoto}
+                        icon={<Camera className="h-4 w-4" />}
+                        onClick={() => void handleCapturePhotoFromWebcam()}
+                      >
+                        Capture Face Photo
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={() => photoFileInputRef.current?.click()}
+                        icon={<Upload className="h-4 w-4" />}
+                      >
+                        Upload File Instead
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        onClick={() => webcam.stop()}
+                      >
+                        Cancel Camera
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--color-border-strong)] bg-white px-4 py-6 text-center">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--color-canvas)] text-[var(--color-brand)]">
+                      <User className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+                        No face photo attached yet
+                      </p>
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        Capture a photo using your webcam or upload a clear JPG/PNG/WebP portrait.
+                      </p>
+                    </div>
+                    {webcam.error && (
+                      <p className="max-w-md rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        {webcam.error} You can still upload a photo file below.
+                      </p>
+                    )}
+                    <div className="flex flex-wrap justify-center gap-2">
+                      <Button
+                        type="button"
+                        variant="primary"
+                        loading={webcam.isStarting}
+                        icon={<Camera className="h-4 w-4" />}
+                        onClick={() => void webcam.start()}
+                      >
+                        Start Camera
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        loading={processingPhoto}
+                        icon={<Upload className="h-4 w-4" />}
+                        onClick={() => photoFileInputRef.current?.click()}
+                      >
+                        Upload Photo File
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Step 3: Pass & Campus Access */}
+          {wizardStep === 2 && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--color-text-primary)]">
+                  Step 3: Pass Category &amp; Gate Access Rules
+                </h3>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                  Configure how this frequent visitor is classified, validity duration, and permitted gates.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="sp-category" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Visitor Category *
+                  </label>
+                  <Select
+                    id="sp-category"
+                    value={form.category}
+                    onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value as StandingPassCategory }))}
+                  >
+                    {STANDING_PASS_CATEGORIES.map((cat) => (
+                      <option key={cat.value} value={cat.value}>
+                        {cat.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div>
+                  <label htmlFor="sp-label" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Custom Label / Role (Optional)
+                  </label>
+                  <Input
+                    id="sp-label"
+                    type="text"
+                    maxLength={120}
+                    value={form.label}
+                    onChange={(e) => setForm((prev) => ({ ...prev, label: e.target.value }))}
+                    placeholder="e.g. PTA President, Water Delivery"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label htmlFor="sp-purpose" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Default Visit Purpose *
+                  </label>
+                  <Input
+                    id="sp-purpose"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={300}
+                    value={form.purpose}
+                    onChange={(e) => setForm((prev) => ({ ...prev, purpose: e.target.value }))}
+                    placeholder="Frequent Campus Visit"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="sp-validity" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Validity Period
+                  </label>
+                  <Select
+                    id="sp-validity"
+                    value={form.validityPreset}
+                    onChange={(e) => setForm((prev) => ({ ...prev, validityPreset: e.target.value }))}
+                  >
+                    {STANDING_PASS_VALIDITY_PRESETS.map((preset) => {
+                      const val = getValidityPresetValue(preset.days);
+                      return (
+                        <option key={val} value={val}>
+                          {preset.label}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                </div>
+
+                <div>
+                  <label htmlFor="sp-gate" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                    Allowed Gate (Optional)
+                  </label>
+                  <Input
+                    id="sp-gate"
+                    type="text"
+                    maxLength={80}
+                    value={form.allowedGate}
+                    onChange={(e) => setForm((prev) => ({ ...prev, allowedGate: e.target.value }))}
+                    placeholder="Leave blank for any gate"
+                  />
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-canvas)] px-3 py-2.5 text-sm">
+                <input
+                  type="checkbox"
+                  checked={form.allowAfterHours}
+                  onChange={(e) => setForm((prev) => ({ ...prev, allowAfterHours: e.target.checked }))}
+                  className="h-4 w-4 rounded border-[var(--color-border-strong)] text-[var(--color-brand)] focus:ring-[var(--color-brand)]"
+                />
+                <span className="font-medium text-[var(--color-text-primary)]">
+                  Allow entry/exit outside normal campus operating hours
+                </span>
+              </label>
+            </div>
+          )}
+
+          {/* Step 4: Optional Vehicle, Notes & Final Review */}
+          {wizardStep === 3 && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--color-text-primary)]">
+                  Step 4: Vehicle, Notes &amp; Final Review
+                </h3>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                  Optionally attach an authorized vehicle and review all details before issuing the QR pass.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 space-y-3">
+                <label className="flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-[var(--color-text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={form.includeVehicle}
+                    onChange={(e) => setForm((prev) => ({ ...prev, includeVehicle: e.target.checked }))}
+                    className="h-4 w-4 rounded border-[var(--color-border-strong)] text-[var(--color-brand)] focus:ring-[var(--color-brand)]"
+                  />
+                  <Car className="h-4 w-4 text-[var(--color-brand)]" />
+                  <span>Attach Authorized Vehicle Information</span>
+                </label>
+
+                {form.includeVehicle && (
+                  <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="sp-vehicle-type" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
+                        Vehicle Type *
+                      </label>
+                      <Select
+                        id="sp-vehicle-type"
+                        value={form.vehicleType}
+                        onChange={(e) => setForm((prev) => ({ ...prev, vehicleType: e.target.value as VehicleType }))}
+                      >
+                        <option value="car">Car / Sedan</option>
+                        <option value="suv">SUV</option>
+                        <option value="van">Van</option>
+                        <option value="motorcycle">Motorcycle</option>
+                        <option value="truck">Delivery Truck</option>
+                        <option value="bicycle">Bicycle / E-Bike</option>
+                        <option value="other">Other</option>
+                      </Select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="sp-plate-number" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
+                        Plate Number *
+                      </label>
+                      <Input
+                        id="sp-plate-number"
+                        type="text"
+                        required={form.includeVehicle}
+                        minLength={3}
+                        maxLength={16}
+                        value={form.plateNumber}
+                        onChange={(e) => setForm((prev) => ({ ...prev, plateNumber: e.target.value }))}
+                        placeholder="e.g. ABC 1234"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="sp-vehicle-color" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
+                        Color (Optional)
+                      </label>
+                      <Input
+                        id="sp-vehicle-color"
+                        type="text"
+                        maxLength={40}
+                        value={form.vehicleColor}
+                        onChange={(e) => setForm((prev) => ({ ...prev, vehicleColor: e.target.value }))}
+                        placeholder="e.g. Silver"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="sp-vehicle-model" className="mb-1 block text-xs font-semibold text-[var(--color-text-secondary)]">
+                        Make / Model (Optional)
+                      </label>
+                      <Input
+                        id="sp-vehicle-model"
+                        type="text"
+                        maxLength={100}
+                        value={form.vehicleMakeModel}
+                        onChange={(e) => setForm((prev) => ({ ...prev, vehicleMakeModel: e.target.value }))}
+                        placeholder="e.g. Toyota Innova"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label htmlFor="sp-notes" className="mb-1 block text-xs font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+                  Internal Admin Notes (Optional)
+                </label>
+                <textarea
+                  id="sp-notes"
+                  rows={2}
+                  maxLength={500}
+                  value={form.notes}
+                  onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
+                  className="w-full rounded-lg border border-[var(--color-border-strong)] p-2.5 text-sm"
+                  placeholder="Optional endorsement reference or authorization notes..."
+                />
+              </div>
+
+              {/* Compact Summary Review Card */}
+              <div className="flex flex-col gap-4 rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 sm:flex-row sm:items-center">
+                {form.photoDataUrl ? (
+                  <img
+                    src={form.photoDataUrl}
+                    alt="Visitor face preview"
+                    className="h-20 w-20 shrink-0 rounded-xl border border-[var(--color-border)] object-cover"
+                  />
+                ) : form.sourcePhotoEvidenceId ? (
+                  <AuthenticatedImage
+                    publicId={form.sourcePhotoEvidenceId}
+                    alt="Visitor face preview"
+                    fallbackText="Photo ready"
+                    className="h-20 w-20 shrink-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-overlay)] object-cover"
+                  />
+                ) : null}
+                <dl className="grid flex-1 grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
+                  <div>
+                    <dt className="text-[var(--color-text-muted)]">Visitor</dt>
+                    <dd className="font-bold text-[var(--color-text-primary)]">
+                      {form.fullName.trim()} {form.gender ? `(${form.gender})` : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--color-text-muted)]">Contact</dt>
+                    <dd className="font-semibold text-[var(--color-text-primary)]">{form.contactNumber.trim()}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--color-text-muted)]">Category</dt>
+                    <dd className="font-semibold text-[var(--color-text-primary)]">
+                      {getStandingPassCategoryMeta(form.category)?.label}
+                      {form.label.trim() ? ` • ${form.label.trim()}` : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--color-text-muted)]">Gate &amp; Validity</dt>
+                    <dd className="font-semibold text-[var(--color-text-primary)]">
+                      {form.allowedGate.trim() || 'Any gate'} ·{' '}
+                      {form.validityPreset === 'never' ? 'Never expires' : `${form.validityPreset} days`}
+                    </dd>
+                  </div>
+                  {form.homeAddress.trim() && (
+                    <div className="sm:col-span-2">
+                      <dt className="text-[var(--color-text-muted)]">Address</dt>
+                      <dd className="text-[var(--color-text-primary)]">{form.homeAddress.trim()}</dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+            </div>
+          )}
+
+          {/* Wizard Navigation Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3">
+            <div>
+              {wizardStep === 0 ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={issuing}
+                  onClick={closeIssueModal}
+                >
+                  Cancel
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={issuing}
+                  icon={<ArrowLeft className="h-4 w-4" />}
+                  onClick={() => setWizardStep((prev) => Math.max(0, prev - 1))}
+                >
+                  Back
+                </Button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-[var(--color-text-muted)]">
+                Step {wizardStep + 1} of {WIZARD_STEPS.length}
+              </span>
+              {wizardStep < WIZARD_STEPS.length - 1 ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  onClick={handleWizardNext}
+                  icon={<ArrowRight className="h-4 w-4" />}
+                >
+                  Next
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  variant="primary"
+                  loading={issuing}
+                  icon={<KeyRound className="h-4 w-4" />}
+                >
+                  Issue Standing Pass &amp; Generate QR
+                </Button>
+              )}
+            </div>
           </div>
         </form>
       </Modal>
 
-      {/* One-Time QR Pass Modal */}
+      {/* Unified Standing Pass View / QR Modal */}
       <Modal
-        isOpen={!!issuedResult}
+        isOpen={!!passDetailModal}
         onClose={() => {
-          setIssuedResult(null);
+          setPassDetailModal(null);
           setQrDataUrl(null);
         }}
-        title="Standing Pass QR Ready"
-        description="One-time standing visitor pass QR token display"
-        size="md"
+        title={passDetailModal?.isNewlyIssued ? 'Standing Pass QR Ready' : 'Standing Pass Details & QR'}
+        description={
+          passDetailModal?.isNewlyIssued
+            ? 'Frequent visitor enrolled with reusable QR pass and portrait photo'
+            : 'View visitor details, portrait photo, and reusable QR pass'
+        }
+        size="lg"
       >
-        {issuedResult && (
+        {passDetailModal && (
           <div className="space-y-4">
-            <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-              <div>
-                <p className="font-bold">One-Time QR Token Display (Security Notice)</p>
-                <p className="mt-0.5">
-                  For security, only a cryptographic hash of this QR token is stored on the server. This QR pass is shown{' '}
-                  <strong>once</strong> and cannot be retrieved again after closing this window. Download or print it now.
-                </p>
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+              {/* Left: QR Pass & Face Photo */}
+              <div className="flex flex-col items-center gap-4 rounded-2xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-4 text-center">
+                <div className="flex h-56 w-56 items-center justify-center rounded-xl border border-[var(--color-border)] bg-white p-2 shadow-xs">
+                  {loadingPassDetail || renderingQr ? (
+                    <div className="flex flex-col items-center gap-2 text-xs text-[var(--color-text-muted)]">
+                      <QrCode className="h-8 w-8 animate-pulse text-[var(--color-brand)]" />
+                      <span>{loadingPassDetail ? 'Loading pass…' : 'Generating QR…'}</span>
+                    </div>
+                  ) : qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt={`Standing Pass QR for ${passDetailModal.pass.fullName}`}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <div className="px-3 text-xs text-[var(--color-text-muted)]">
+                      {passDetailModal.qrToken === null
+                        ? 'QR re-view is unavailable for passes issued before QR recovery was enabled.'
+                        : 'QR image unavailable'}
+                    </div>
+                  )}
+                </div>
+
+                <div className="w-full space-y-2 border-t border-[var(--color-border)] pt-3">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-text-muted)]">
+                    Registered Face Portrait
+                  </p>
+                  {passDetailModal.pass.hasPhoto ? (
+                    <AuthenticatedImage
+                      publicId={passDetailModal.pass.id}
+                      alt={`Face portrait of ${passDetailModal.pass.fullName}`}
+                      fallbackText="Face portrait unavailable"
+                      className="mx-auto h-36 w-36 rounded-xl border border-[var(--color-border)] bg-white object-cover"
+                    />
+                  ) : (
+                    <div className="mx-auto flex h-28 w-full max-w-[220px] items-center justify-center rounded-xl border border-dashed border-[var(--color-border-strong)] bg-white p-3 text-xs text-[var(--color-text-muted)]">
+                      No portrait stored (issued before photo requirement).
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right: Complete Pass Information */}
+              <div className="flex flex-col justify-between space-y-4">
+                <div>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-lg font-bold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.fullName}
+                      </h3>
+                      <p className="text-xs font-semibold text-[var(--color-brand)]">
+                        {getStandingPassCategoryMeta(passDetailModal.pass.category)?.label ?? 'Other Authorized Regular'}
+                        {passDetailModal.pass.label ? ` • ${passDetailModal.pass.label}` : ''}
+                      </p>
+                    </div>
+                    <StatusBadge
+                      status={passDetailModal.pass.status === 'suspended' ? 'pending' : passDetailModal.pass.status}
+                      label={formatStandingPassStatusLabel(passDetailModal.pass.status)}
+                    />
+                  </div>
+
+                  <dl className="mt-4 space-y-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-3.5 text-xs">
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Reference ID:</dt>
+                      <dd className="font-mono font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.publicReference.slice(0, 18)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Sex:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.gender || 'Not specified'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Contact:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.contactNumber}
+                      </dd>
+                    </div>
+                    {passDetailModal.pass.email && (
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-[var(--color-text-muted)]">Email:</dt>
+                        <dd className="font-semibold text-[var(--color-text-primary)] break-all">
+                          {passDetailModal.pass.email}
+                        </dd>
+                      </div>
+                    )}
+                    {passDetailModal.pass.homeAddress && (
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-[var(--color-text-muted)] shrink-0">Address:</dt>
+                        <dd className="text-right font-semibold text-[var(--color-text-primary)]">
+                          {passDetailModal.pass.homeAddress}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Purpose:</dt>
+                      <dd className="text-right font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.purpose}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Validity:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.validUntil
+                          ? formatManilaDate(passDetailModal.pass.validUntil)
+                          : 'Never expires'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Allowed Gate:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.allowedGate || 'Any Authorized Gate'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">After Hours:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.allowAfterHours ? 'Allowed' : 'Campus Hours Policy'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Vehicle:</dt>
+                      <dd className="font-mono font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.plateNumber
+                          ? `${passDetailModal.pass.plateNumber}${passDetailModal.pass.vehicleType ? ` (${passDetailModal.pass.vehicleType})` : ''}`
+                          : 'Walk-in / None'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Total Visits:</dt>
+                      <dd className="font-semibold text-[var(--color-text-primary)]">
+                        {passDetailModal.pass.totalVisits}
+                        {passDetailModal.pass.lastScannedAt
+                          ? ` • Last: ${formatManilaDateTime(passDetailModal.pass.lastScannedAt)}`
+                          : ''}
+                      </dd>
+                    </div>
+                    {passDetailModal.pass.notes && (
+                      <div className="border-t border-[var(--color-border)] pt-2">
+                        <dt className="text-[var(--color-text-muted)]">Admin Notes:</dt>
+                        <dd className="mt-0.5 text-[var(--color-text-primary)]">{passDetailModal.pass.notes}</dd>
+                      </div>
+                    )}
+                    {passDetailModal.pass.revokeReason && (
+                      <div className="border-t border-[var(--color-border)] pt-2">
+                        <dt className="text-[var(--color-text-muted)]">Status Reason:</dt>
+                        <dd className="mt-0.5 text-[var(--color-danger)]">{passDetailModal.pass.revokeReason}</dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
               </div>
             </div>
 
-            <div className="flex flex-col items-center rounded-2xl border border-[var(--color-border)] bg-[var(--color-canvas)] p-5 text-center">
-              <div className="mb-3 flex h-60 w-60 items-center justify-center rounded-xl border border-[var(--color-border)] bg-white p-2 shadow-xs">
-                {renderingQr ? (
-                  <div className="flex flex-col items-center gap-2 text-xs text-[var(--color-text-muted)]">
-                    <QrCode className="h-8 w-8 animate-pulse text-[var(--color-brand)]" />
-                    <span>Generating QR…</span>
-                  </div>
-                ) : qrDataUrl ? (
-                  <img
-                    src={qrDataUrl}
-                    alt={`Standing Pass QR for ${issuedResult.standingPass.fullName}`}
-                    className="h-full w-full object-contain"
-                  />
-                ) : (
-                  <div className="text-xs text-[var(--color-danger)]">QR image unavailable</div>
-                )}
-              </div>
-
-              <h3 className="text-lg font-bold text-[var(--color-text-primary)]">
-                {issuedResult.standingPass.fullName}
-              </h3>
-              <p className="mt-0.5 text-xs font-semibold text-[var(--color-brand)]">
-                {getStandingPassCategoryMeta(issuedResult.standingPass.category)?.label ?? 'Other Authorized Regular'}
-                {issuedResult.standingPass.label ? ` • ${issuedResult.standingPass.label}` : ''}
-              </p>
-
-              <dl className="mt-4 w-full space-y-1.5 rounded-xl border border-[var(--color-border)] bg-white p-3 text-left text-xs">
-                <div className="flex justify-between gap-2">
-                  <dt className="text-[var(--color-text-muted)]">Reference:</dt>
-                  <dd className="font-mono font-semibold text-[var(--color-text-primary)]">
-                    {issuedResult.standingPass.publicReference.slice(0, 18)}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-[var(--color-text-muted)]">Validity:</dt>
-                  <dd className="font-semibold text-[var(--color-text-primary)]">
-                    {issuedResult.standingPass.validUntil
-                      ? formatManilaDate(issuedResult.standingPass.validUntil)
-                      : 'Never expires'}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-[var(--color-text-muted)]">Allowed Gate:</dt>
-                  <dd className="font-semibold text-[var(--color-text-primary)]">
-                    {issuedResult.standingPass.allowedGate || 'Any Authorized Gate'}
-                  </dd>
-                </div>
-                {issuedResult.standingPass.plateNumber && (
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-[var(--color-text-muted)]">Vehicle:</dt>
-                    <dd className="font-mono font-semibold text-[var(--color-text-primary)]">
-                      {issuedResult.standingPass.plateNumber}
-                    </dd>
-                  </div>
-                )}
-              </dl>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3">
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
@@ -1402,12 +2066,38 @@ export function StandingPassPanel({ prefill, onPrefillConsumed }: StandingPassPa
                 >
                   Print Pass
                 </Button>
+                {passDetailModal.pass.status === 'active' && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    icon={<PauseCircle className="h-4 w-4" />}
+                    onClick={() => {
+                      setStatusReason('');
+                      setStatusTarget({ pass: passDetailModal.pass, nextStatus: 'suspended' });
+                    }}
+                  >
+                    Suspend
+                  </Button>
+                )}
+                {passDetailModal.pass.status === 'suspended' && (
+                  <Button
+                    type="button"
+                    variant="success"
+                    icon={<PlayCircle className="h-4 w-4" />}
+                    onClick={() => {
+                      setStatusReason('');
+                      setStatusTarget({ pass: passDetailModal.pass, nextStatus: 'active' });
+                    }}
+                  >
+                    Reactivate
+                  </Button>
+                )}
               </div>
               <Button
                 type="button"
                 variant="ghost"
                 onClick={() => {
-                  setIssuedResult(null);
+                  setPassDetailModal(null);
                   setQrDataUrl(null);
                 }}
               >

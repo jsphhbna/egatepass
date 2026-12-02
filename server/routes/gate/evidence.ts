@@ -63,7 +63,60 @@ async function handleRequest(request: Request): Promise<Response> {
       .select('visitor_id, bucket_id, object_path, content_type, expires_at, purged_at, kind')
       .eq('id', evidenceId.data).maybeSingle();
     if (evidenceError) throw evidenceError;
-    if (!evidence) return jsonResponse(404, { error: 'Evidence not found', code: 'evidence_record_not_found' });
+    if (!evidence) {
+      const { data: standingPass, error: standingError } = await admin
+        .from('standing_visitor_passes')
+        .select('id, photo_bucket_id, photo_object_path, photo_content_type')
+        .eq('id', evidenceId.data)
+        .maybeSingle();
+      if (standingError) throw standingError;
+      if (!standingPass || !standingPass.photo_bucket_id || !standingPass.photo_object_path) {
+        return jsonResponse(404, { error: 'Evidence not found', code: 'evidence_record_not_found' });
+      }
+
+      if (stationDevice) {
+        const { data: linkedVisitors, error: linkedErr } = await admin
+          .from('visitors')
+          .select('id')
+          .eq('standing_pass_id', standingPass.id);
+        if (linkedErr) throw linkedErr;
+        const linkedIds = (linkedVisitors || []).map((row: { id: string }) => row.id);
+        if (linkedIds.length === 0) {
+          return jsonResponse(403, { error: 'Evidence is not operationally accessible at this station', code: 'station_gate_unauthorized' });
+        }
+        const { data: matchingPasses, error: passErr } = await admin
+          .from('passes')
+          .select('id, gate')
+          .in('visitor_id', linkedIds)
+          .eq('source', 'portal')
+          .not('entry_scanned_at', 'is', null)
+          .in('status', ['inside', 'exited']);
+        if (passErr) throw passErr;
+        const normalizedStationGate = stationDevice.gate.trim().toLowerCase();
+        const hasStationPass = (matchingPasses || []).some(
+          (p: { gate?: string | null }) => (p.gate ?? '').trim().toLowerCase() === normalizedStationGate,
+        );
+        if (!hasStationPass) {
+          return jsonResponse(403, { error: 'Evidence is not operationally accessible at this station', code: 'station_gate_unauthorized' });
+        }
+      }
+
+      const spFile = await admin.storage
+        .from(standingPass.photo_bucket_id)
+        .download(standingPass.photo_object_path);
+      if (spFile.error || !spFile.data) {
+        return jsonResponse(404, { error: 'Evidence object not found', code: 'storage_object_missing' });
+      }
+      return new Response(spFile.data, {
+        status: 200,
+        headers: {
+          'Cache-Control': 'private, no-store',
+          'Content-Type': standingPass.photo_content_type || 'image/jpeg',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     if (evidence.purged_at) return jsonResponse(410, { error: 'Evidence expired', code: 'evidence_purged' });
 
     const isExpired = new Date(evidence.expires_at).getTime() <= Date.now();

@@ -462,6 +462,9 @@ export const SERVER_DIRECT_TABLE_OPERATIONS: DirectServerTableOperation[] = [
   { file: 'server/sms.ts', table: 'sms_logs', operations: ['SELECT', 'INSERT'], purpose: 'Log outbound SMS activity and count daily sent SMS' },
   { file: 'server/routes/admin/sms.ts', table: 'sms_logs', operations: ['SELECT'], purpose: 'Query SMS logs for admin audit feed' },
   { file: 'server/lib/standingPass.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'List and fetch standing visitor passes after RPC issuance' },
+  { file: 'server/lib/standingPass.ts', table: 'visitor_evidence', operations: ['SELECT'], purpose: 'Lookup and copy visitor portrait photo when promoting an existing visitor pass to a standing pass' },
   { file: 'server/routes/admin/retention-maintenance.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'Protect active standing passes and linked returning profiles from retention purge' },
+  { file: 'server/routes/gate/evidence.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'Serve standing visitor pass face portrait photo for authorized gate verification' },
+  { file: 'server/routes/gate/guard-station-feed.ts', table: 'standing_visitor_passes', operations: ['SELECT'], purpose: 'Resolve standing pass portrait availability for live gate station display' },
   { file: 'server/routes/gate/guard-station-feed.ts', table: 'visit_events', operations: ['SELECT'], purpose: 'Read standing pass entry metadata from scan_entry visit_events' },
 ];
